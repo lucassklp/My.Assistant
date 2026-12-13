@@ -1,0 +1,215 @@
+"""
+Cliente do PoC (roda no Raspberry Pi, ou no PC para teste).
+
+Só captura o microfone e toca o áudio: todo o processamento (VAD, STT, LLM, TTS) é feito no
+servidor do PC. Half-duplex: o microfone só é enviado nos estados idle/listening.
+
+    python client.py --server ws://192.168.1.229:8765/ws
+    python client.py --list-devices
+"""
+import argparse
+import asyncio
+import json
+import os
+import queue
+import sys
+import threading
+import time
+import wave
+
+import numpy as np
+import sounddevice as sd
+import websockets
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+class Player:
+    """Thread de reprodução: toca PCM int16 mono de uma fila, reabrindo o stream se a taxa mudar."""
+
+    def __init__(self, device):
+        self.device = device
+        self.q: queue.Queue = queue.Queue()
+        self.stream: sd.RawOutputStream | None = None
+        self.stream_sr = None  # taxa com que o stream foi aberto
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def play(self, pcm: bytes, sr: int):
+        self.q.put(("pcm", pcm, sr))
+
+    def mark(self, callback):
+        """callback() é chamado quando tudo que foi enfileirado antes terminar de tocar."""
+        self.q.put(("mark", callback, None))
+
+    def flush(self):
+        with self.q.mutex:
+            self.q.queue.clear()
+
+    def _open(self, sr: int):
+        if self.stream:
+            self.stream.stop()
+            self.stream.close()
+        try:
+            self.stream = sd.RawOutputStream(samplerate=sr, channels=1, dtype="int16", device=self.device)
+            self.stream_sr = sr
+        except sd.PortAudioError:
+            # o dispositivo não aceita essa taxa: abre na taxa padrão e reamostra
+            dev_sr = int(sd.query_devices(self.device, "output")["default_samplerate"])
+            self.stream = sd.RawOutputStream(samplerate=dev_sr, channels=1, dtype="int16", device=self.device)
+            self.stream_sr = dev_sr
+        self.stream.start()
+        self.src_sr = sr
+
+    def _run(self):
+        while True:
+            kind, a, sr = self.q.get()
+            if kind == "mark":
+                if self.stream:
+                    time.sleep(self.stream.latency)  # deixa o buffer do dispositivo esvaziar
+                a()
+                continue
+            if self.stream is None or getattr(self, "src_sr", None) != sr:
+                self._open(sr)
+            data = a
+            if self.stream_sr != sr:
+                x = np.frombuffer(a, dtype=np.int16).astype(np.float32)
+                n = int(len(x) * self.stream_sr / sr)
+                data = np.interp(np.linspace(0, len(x) - 1, n), np.arange(len(x)), x).astype(np.int16).tobytes()
+            self.stream.write(data)
+
+
+def load_wav(path: str) -> tuple[bytes, int]:
+    with wave.open(path, "rb") as w:
+        sr, ch, width = w.getframerate(), w.getnchannels(), w.getsampwidth()
+        frames = w.readframes(w.getnframes())
+    if width == 3:  # 24-bit: fica com os 2 bytes mais significativos de cada amostra
+        b = np.frombuffer(frames, dtype=np.uint8).reshape(-1, 3)
+        x = (b[:, 1].astype(np.uint16) | (b[:, 2].astype(np.uint16) << 8)).view(np.int16)
+    else:
+        x = np.frombuffer(frames, dtype={1: np.uint8, 2: np.int16, 4: np.int32}[width])
+    if width == 1:
+        x = ((x.astype(np.int16) - 128) << 8)
+    elif width == 4:
+        x = (x >> 16).astype(np.int16)
+    if ch > 1:
+        x = x.reshape(-1, ch).mean(axis=1).astype(np.int16)
+    return x.astype(np.int16).tobytes(), sr
+
+
+class Client:
+    def __init__(self, args):
+        self.args = args
+        self.player = Player(args.output_device)
+        self.confirm = load_wav(os.path.join(HERE, "confirm.wav"))
+        in_info = sd.query_devices(args.input_device, "input")
+        self.samplerate = args.samplerate or int(in_info["default_samplerate"])
+        self.blocksize = int(self.samplerate * args.block_ms / 1000)
+        self.mic_q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=50)
+        self.state = "idle"
+        self.loop: asyncio.AbstractEventLoop | None = None
+        print(f"Microfone: {in_info['name']} @ {self.samplerate}Hz, blocos de {args.block_ms}ms")
+
+    def _mic_callback(self, indata, frames, time_info, status):
+        if status:
+            print(f"\n[mic] {status}", file=sys.stderr)
+        data = bytes(indata)
+        self.loop.call_soon_threadsafe(self._enqueue_mic, data)
+
+    def _enqueue_mic(self, data: bytes):
+        if self.mic_q.full():
+            self.mic_q.get_nowait()  # descarta o mais antigo em vez de acumular atraso
+        self.mic_q.put_nowait(data)
+
+    @property
+    def mic_open(self) -> bool:
+        return self.state in ("idle", "listening")
+
+    async def _send_mic(self, ws):
+        while True:
+            data = await self.mic_q.get()
+            if self.mic_open:
+                await ws.send(data)
+
+    async def _receive(self, ws):
+        async for msg in ws:
+            if isinstance(msg, bytes):
+                self.player.play(msg, self.audio_sr)
+                continue
+            m = json.loads(msg)
+            kind = m.get("type")
+            if kind == "state":
+                self.state = m["value"]
+                print(f"\n[{self.state}]", flush=True)
+            elif kind == "partial":
+                print(f"\r  … {m['text'][-100:]}", end="", flush=True)
+            elif kind == "transcript":
+                print(f"\r  > {m['text']}", flush=True)
+            elif kind == "play_sound" and m.get("name") == "confirm":
+                self.player.play(*self.confirm)
+            elif kind == "audio_start":
+                self.audio_sr = int(m["sample_rate"])
+            elif kind == "response_end":
+                loop = asyncio.get_running_loop()
+                self.player.mark(
+                    lambda: asyncio.run_coroutine_threadsafe(ws.send(json.dumps({"type": "playback_done"})), loop)
+                )
+
+    async def run(self):
+        self.loop = asyncio.get_running_loop()
+        self.audio_sr = 24000
+        with sd.RawInputStream(
+            samplerate=self.samplerate,
+            blocksize=self.blocksize,
+            dtype="int16",
+            channels=1,
+            device=self.args.input_device,
+            callback=self._mic_callback,
+        ):
+            backoff = 1
+            while True:
+                try:
+                    print(f"Conectando em {self.args.server}...")
+                    async with websockets.connect(self.args.server, max_size=None, ping_interval=20) as ws:
+                        backoff = 1
+                        print("Conectado. Diga a wake word!")
+                        await ws.send(json.dumps({"type": "hello", "sample_rate": self.samplerate, "channels": 1}))
+                        sender = asyncio.create_task(self._send_mic(ws))
+                        try:
+                            await self._receive(ws)
+                        finally:
+                            sender.cancel()
+                except (OSError, websockets.ConnectionClosed, websockets.InvalidHandshake) as exc:
+                    print(f"\nConexão perdida/indisponível ({exc}). Tentando de novo em {backoff}s...")
+                self.state = "idle"
+                self.player.flush()
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 30)
+
+
+def parse_device(value):
+    if value is None:
+        return None
+    return int(value) if value.isdigit() else value
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Cliente de voz do My.Assistant (PoC)")
+    parser.add_argument("--server", default=os.getenv("ASSISTANT_SERVER", "ws://192.168.1.229:8765/ws"))
+    parser.add_argument("--input-device", type=parse_device, default=os.getenv("ASSISTANT_INPUT_DEVICE"))
+    parser.add_argument("--output-device", type=parse_device, default=os.getenv("ASSISTANT_OUTPUT_DEVICE"))
+    parser.add_argument("--samplerate", type=int, default=None, help="Taxa do microfone (padrão: a do dispositivo)")
+    parser.add_argument("--block-ms", type=int, default=64)
+    parser.add_argument("--list-devices", action="store_true")
+    args = parser.parse_args()
+    if args.list_devices:
+        print(sd.query_devices())
+        return
+    try:
+        asyncio.run(Client(args).run())
+    except KeyboardInterrupt:
+        print("\nConcluído")
+
+
+if __name__ == "__main__":
+    main()

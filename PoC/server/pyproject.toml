@@ -1,0 +1,26 @@
+[project]
+name = "my-assistant-server"
+version = "0.1.0"
+description = "PoC: servidor principal (VAD/STT streaming/LLM/sessão) do My.Assistant rodando no PC"
+requires-python = "==3.12.*"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "numpy",
+    "soundfile",
+    "soxr",
+    "httpx",
+    "python-dotenv",
+    "torch",
+    "torchaudio",
+    "silero-vad",
+    "transformers>=5.13",
+    "accelerate",
+    "librosa",
+]
+
+[project.optional-dependencies]
+whisper = ["faster-whisper>=1.1"]
+
+[tool.uv]
+package = false

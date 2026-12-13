@@ -1,0 +1,20 @@
+[project]
+name = "my-assistant-tts"
+version = "0.1.0"
+description = "PoC: microserviço de TTS (Qwen3-TTS) do My.Assistant"
+requires-python = "==3.12.*"
+# Processo separado: CUDA graphs do faster-qwen3-tts não convivem bem com outras threads
+# usando a GPU durante a captura, e o serviço pode ser reiniciado sem derrubar o STT.
+dependencies = [
+    "faster-qwen3-tts>=0.5.4",
+    # qwen-tts-hf quebra com transformers>=5.2x (MimiModel.upsample virou property)
+    "transformers>=5.15.1,<5.16",
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "numpy",
+    "soundfile",
+    "python-dotenv",
+]
+
+[tool.uv]
+package = false

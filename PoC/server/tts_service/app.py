@@ -1,0 +1,122 @@
+"""
+Microserviço de TTS: Qwen3-TTS (clonagem da voz de referência) acelerado com
+faster-qwen3-tts (CUDA graphs), com streaming do áudio durante a geração.
+
+    uv run uvicorn app:app --host 127.0.0.1 --port 8766
+
+POST /synthesize {"text": "..."} -> corpo em streaming: PCM int16 mono little-endian;
+                                    header X-Sample-Rate com a taxa de amostragem.
+GET  /health
+"""
+import asyncio
+import logging
+import os
+import threading
+import time
+from contextlib import asynccontextmanager
+
+import numpy as np
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import StreamingResponse
+from faster_qwen3_tts import FasterQwen3TTS
+from pydantic import BaseModel
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+load_dotenv(os.path.join(HERE, "..", ".env"))
+
+TTS_MODEL = os.getenv("TTS_MODEL", "Qwen/Qwen3-TTS-12Hz-1.7B-Base")
+TTS_VOICE = os.getenv("TTS_VOICE", "minnie")
+TTS_LANGUAGE = os.getenv("TTS_LANGUAGE", "Portuguese")
+# Passos do codec por chunk de streaming (12 ≈ 1s de áudio). Menor = primeiro áudio mais cedo.
+TTS_CHUNK_STEPS = int(os.getenv("TTS_CHUNK_STEPS", "6"))
+TTS_TEMPERATURE = float(os.getenv("TTS_TEMPERATURE", "0.8"))
+
+log = logging.getLogger("tts")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [tts] %(message)s")
+
+
+class State:
+    model: FasterQwen3TTS | None = None
+    ref_audio: str = ""
+    ref_text: str = ""
+    lock = threading.Lock()  # uma geração por vez (CUDA graphs com cache estático)
+
+
+state = State()
+
+
+def load():
+    ref_wav = os.path.join(HERE, "voices", f"{TTS_VOICE}_ref.wav")
+    ref_txt = os.path.join(HERE, "voices", f"{TTS_VOICE}_ref.txt")
+    if not os.path.exists(ref_wav) or not os.path.exists(ref_txt):
+        raise RuntimeError(
+            f"Voz de referência não encontrada ({ref_wav}). Rode: uv run python design_voice.py"
+        )
+    log.info("Carregando %s...", TTS_MODEL)
+    state.model = FasterQwen3TTS.from_pretrained(TTS_MODEL)
+    state.ref_audio = ref_wav
+    with open(ref_txt, encoding="utf-8") as f:
+        state.ref_text = f.read().strip()
+    log.info("Capturando CUDA graphs e aquecendo com a voz '%s' (~30s na primeira vez)...", TTS_VOICE)
+    for _ in synth_stream("Olá, tudo bem?"):
+        pass
+    log.info("TTS pronto (sample rate %d).", state.model.sample_rate)
+
+
+def synth_stream(text: str):
+    """Gera PCM int16 em pedaços conforme o modelo produz o áudio."""
+    with state.lock:
+        t0 = time.perf_counter()
+        first = None
+        total = 0
+        for chunk, sr, _timing in state.model.generate_voice_clone_streaming(
+            text=text,
+            language=TTS_LANGUAGE,
+            ref_audio=state.ref_audio,
+            ref_text=state.ref_text,
+            chunk_size=TTS_CHUNK_STEPS,
+            temperature=TTS_TEMPERATURE,
+        ):
+            if first is None:
+                first = time.perf_counter() - t0
+            pcm = (np.clip(chunk, -1.0, 1.0) * 32767).astype(np.int16)
+            total += len(pcm)
+            yield pcm.tobytes()
+        dt = time.perf_counter() - t0
+        audio_s = total / state.model.sample_rate
+        log.info(
+            "synth: 1º áudio %.0fms, total %.2fs p/ %.2fs de áudio (%.1fx tempo real): %s",
+            (first or 0) * 1000, dt, audio_s, audio_s / max(dt, 1e-6), text[:60],
+        )
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    await asyncio.to_thread(load)
+    yield
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+class SynthRequest(BaseModel):
+    text: str
+
+
+@app.get("/health")
+def health():
+    return {"ok": state.model is not None, "model": TTS_MODEL, "voice": TTS_VOICE}
+
+
+@app.post("/synthesize")
+def synthesize(req: SynthRequest):
+    # Endpoint síncrono: o FastAPI itera o gerador numa threadpool, sem bloquear o loop.
+    text = req.text.strip()
+    if not text:
+        raise HTTPException(400, "texto vazio")
+    return StreamingResponse(
+        synth_stream(text),
+        media_type="application/octet-stream",
+        headers={"X-Sample-Rate": str(state.model.sample_rate)},
+    )
