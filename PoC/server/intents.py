@@ -1,6 +1,10 @@
 """
 Intents adaptadas de src/intents.py, com normalização do texto (o STT do PoC devolve
 pontuação e maiúsculas, que o Vosk original não devolvia).
+
+Os parsers deste arquivo são os do português; os do inglês e do espanhol estão em lang_en.py e lang_es.py
+(get_intent escolhe pelo idioma). A troca de idioma ("troca para espanhol", "switch to English",
+"habla portugués") e a wake word são reconhecidas em qualquer idioma.
 """
 import re
 import unicodedata
@@ -8,6 +12,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 import config
+import i18n
 
 
 class Intent(Enum):
@@ -24,6 +29,7 @@ class Intent(Enum):
     ALARM = 9  # parâmetro: "alarm" | "schedule" | "remind" | "maybe" (só é alarme se tiver data/hora)
     ALARM_LIST = 10
     ALARM_CANCEL = 11  # parâmetro: "next" | "last" | "all"
+    LANGUAGE = 12  # parâmetro: "pt" | "en" | "es"
 
 
 @dataclass
@@ -63,7 +69,10 @@ dictionary = {
 
 def _wake_pattern() -> re.Pattern:
     # cumprimento + nome, com ou sem espaço entre eles ("oi mini", "oimini", "e ai mini")
-    greets = "|".join(re.escape(normalize(g)).replace(r"\ ", r"\s*") for g in config.WAKE_GREETINGS)
+    # os cumprimentos de todos os idiomas valem sempre ("Olá Minnie", "Hey Minnie", "Hola Minnie")
+    words = [*config.WAKE_GREETINGS, *(g for gs in i18n.WAKE_GREETINGS.values() for g in gs)]
+    words = sorted({normalize(w) for w in words if normalize(w)}, key=len, reverse=True)
+    greets = "|".join(re.escape(g).replace(r"\ ", r"\s*") for g in words)
     names = "|".join(re.escape(normalize(n)) for n in config.WAKE_NAMES)
     return re.compile(rf"\b(?:{greets})\s*(?:{names})\b")
 
@@ -73,7 +82,7 @@ _WAKE_RE = _wake_pattern()
 
 def find_wake_word(text: str) -> tuple[bool, str]:
     """
-    Procura a wake word ("oi minnie", "hey minnie", "e aí minnie") no texto normalizado.
+    Procura a wake word ("oi minnie", "hey minnie", "hola minnie") no texto normalizado.
     Retorna (encontrou, restante_depois_da_wake_word). O restante preserva o texto original
     o máximo possível para ser usado como comando ("oi minnie, pesquise sobre a lua").
     """
@@ -91,8 +100,13 @@ def _original_tail(text: str, tail_norm: str) -> str:
     return rest.strip(" ,.!?")
 
 
-def get_intent(utterance: str) -> IntentData:
+def get_intent(utterance: str, lang: str = "pt") -> IntentData:
     norm = normalize(utterance)
+    code = parse_language(norm)  # em qualquer idioma: o STT pode estar no idioma antigo
+    if code is not None:
+        return IntentData(Intent.LANGUAGE, utterance, [code])
+    if (mod := i18n.module(lang)) is not None:
+        return mod.get_intent(norm, utterance)
     clock = parse_clock(norm)  # antes de PLAY: "coloca um alarme às 7" não é música
     if clock is not None:
         return IntentData(clock[0], utterance, clock[1:])
@@ -171,6 +185,59 @@ def number_to_words(n: int, feminine: bool = False) -> str:
         words = re.sub(r"\bum$", "uma", words)
         words = re.sub(r"\bdois$", "duas", words)
     return words
+
+
+def say_number(n: int, lang: str = "pt", feminine: bool = False) -> str:
+    """Número por extenso no idioma (o TTS lê mal os dígitos)."""
+    mod = i18n.module(lang)
+    return mod.number_to_words(n, feminine) if mod else number_to_words(n, feminine)
+
+
+# --- troca de idioma (qualquer idioma) ------------------------------------------------------
+# Só a frase inteira de troca: "troca para espanhol", "fala em inglês comigo", "idioma português",
+# "switch to Spanish", "speak English please", "cambia a inglés", "habla portugués", "en español, por favor".
+# "como se diz obrigado em inglês" não é troca (sobram palavras fora do vocabulário abaixo).
+_LANG_NAMES = {
+    "pt": {"portugues", "portuguesa", "portuguese", "brasileiro"},
+    "en": {"ingles", "inglesa", "english"},
+    "es": {"espanhol", "espanhola", "espanol", "spanish", "castelhano", "castellano"},
+}
+_LANG_VERBS = {
+    # pt
+    "troca", "trocar", "troque", "muda", "mudar", "mude", "altera", "alterar", "altere", "passa", "passar",
+    "passe", "fala", "falar", "fale", "coloca", "colocar", "coloque", "bota", "botar", "poe", "usa", "usar",
+    "configura", "configurar", "vamos", "conversa", "conversar", "responde", "responda", "responder",
+    # en
+    "switch", "change", "speak", "talk", "set", "use", "go", "let", "answer", "reply", "respond",
+    # es
+    "cambia", "cambiar", "cambie", "pasa", "pasar", "pase", "habla", "hablar", "hable", "pon", "poner",
+    "ponte", "contesta",
+}
+_LANG_NOUNS = {"idioma", "lingua", "linguagem", "language", "lengua", "idiomas"}
+_LANG_PREPS = {"em", "in", "en"}  # "em espanhol", "in English", "en español": troca mesmo sem verbo
+_LANG_FILLER = {
+    "para", "pra", "pro", "no", "na", "o", "a", "ao", "os", "as", "de", "do", "da", "to", "into", "the", "el",
+    "al", "la", "del", "agora", "now", "ahora", "comigo", "conmigo", "with", "me", "only", "so", "solo",
+    "sempre", "always", "siempre", "minnie", "mini", "por", "favor", "please", "pode", "can", "could", "you",
+    "puedes", "podrias", "voce", "tu", "seu", "sua", "your", "su", "meu", "my", "mi", "s", "us", "partir",
+    "diante", "adelante", "from", "on", "ok", "okay", "then", "entao", "entonces", "lets",
+}
+
+
+def parse_language(norm: str) -> str | None:
+    """Código do idioma pedido ("pt", "en", "es"), se a frase inteira for um pedido de troca."""
+    words = norm.split()
+    found = {code for code, names in _LANG_NAMES.items() for w in words if w in names}
+    if len(found) != 1:
+        return None
+    names = _LANG_NAMES[next(iter(found))]
+    rest = [w for w in words if w not in names]
+    if any(w not in _LANG_VERBS | _LANG_NOUNS | _LANG_PREPS | _LANG_FILLER for w in rest):
+        return None
+    has_prep = any(words[i] in _LANG_PREPS and words[i + 1] in names for i in range(len(words) - 1))
+    if not (has_prep or any(w in _LANG_VERBS | _LANG_NOUNS for w in rest)):
+        return None
+    return next(iter(found))
 
 
 # --- volume ---------------------------------------------------------------------------------

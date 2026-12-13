@@ -12,7 +12,7 @@ import os
 import time
 import uuid
 from dataclasses import asdict, dataclass
-from typing import Callable, Iterable
+from typing import Awaitable, Callable, Iterable
 
 import numpy as np
 
@@ -35,6 +35,7 @@ class AlarmStore:
     def __init__(self, path: str):
         self.path = path
         self.alarms: list[Alarm] = []
+        self.listeners: list[Callable[[], None]] = []  # chamados quando a lista muda (o PWA mostra a lista)
         self._load()
 
     def _load(self):
@@ -56,6 +57,11 @@ class AlarmStore:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump([asdict(a) for a in self.alarms], f, ensure_ascii=False, indent=2)
         os.replace(tmp, self.path)
+        for listener in self.listeners:
+            try:
+                listener()
+            except Exception:  # noqa: BLE001
+                log.exception("erro num listener dos alarmes")
 
     def add(self, at: float, label: str = "") -> Alarm:
         alarm = Alarm(uuid.uuid4().hex[:8], at, label, time.time())
@@ -67,6 +73,9 @@ class AlarmStore:
 
     def pending(self) -> list[Alarm]:
         return list(self.alarms)
+
+    def get(self, alarm_id: str) -> Alarm | None:
+        return next((a for a in self.alarms if a.id == alarm_id), None)
 
     def remove(self, alarms: Iterable[Alarm]):
         ids = {a.id for a in alarms}
@@ -92,12 +101,24 @@ class AlarmStore:
 store = AlarmStore(config.ALARMS_FILE)
 
 
-async def run_scheduler(get_targets: Callable[[], list]):
-    """Dispara os alarmes vencidos: chama target.ring_alarm(alarm) em cada cliente conectado."""
+async def run_scheduler(get_targets: Callable[[], list], on_due: Callable[[Alarm], Awaitable] | None = None):
+    """
+    Dispara os alarmes vencidos: chama target.ring_alarm(alarm) em cada cliente conectado.
+    on_due(alarm) (o push notification) roda uma vez por alarme, na hora, mesmo sem cliente conectado.
+    """
+    notified: set[str] = set()
+    tasks: set[asyncio.Task] = set()
     while True:
         await asyncio.sleep(SCHEDULER_TICK_S)
         now = time.time()
         due = [a for a in store.pending() if a.at <= now]
+        notified &= {a.id for a in due}
+        for alarm in due:
+            if on_due and alarm.id not in notified:
+                notified.add(alarm.id)
+                task = asyncio.create_task(on_due(alarm))
+                tasks.add(task)
+                task.add_done_callback(tasks.discard)
         if not due:
             continue
         targets = get_targets()

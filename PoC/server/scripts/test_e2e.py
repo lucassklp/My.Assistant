@@ -14,6 +14,9 @@ Teste ponta a ponta sem microfone: simula o Pi enviando áudio em tempo real pel
     uv run python scripts/test_e2e.py --say "Oi Minnie, toca Garota de Ipanema" --say "Oi Minnie, para a música"
     # volume (o script faz o papel do Pi e responde ao set_volume; começa em 50)
     uv run python scripts/test_e2e.py --say "Oi Minnie, abaixa o volume para 30"
+    # idiomas: --lang é o idioma da voz sintetizada de cada turno, na ordem (o último se repete)
+    uv run python scripts/test_e2e.py --lang pt --lang es --say "Olá Minnie, trocar para espanhol" \
+        --say "Hola Minnie, ¿qué hora es?"
 
 Salva cada resposta em out_e2e_<n>.wav (música em out_e2e_<n>_music.wav) e imprime a linha do tempo.
 """
@@ -37,13 +40,13 @@ SR = 16000
 BLOCK = int(SR * 0.064)
 
 
-async def make_input(say: str | None, wav: str | None) -> np.ndarray:
+async def make_input(say: str | None, wav: str | None, lang: str = "pt") -> np.ndarray:
     if wav:
         audio, sr = sf.read(wav, dtype="float32", always_2d=True)
         audio = audio.mean(axis=1)
     else:
         chunks, sr = [], 24000
-        async for sr, pcm in tts_client.synth_stream(say):
+        async for sr, pcm in tts_client.synth_stream(say, lang):
             chunks.append(np.frombuffer(pcm, dtype=np.int16))
         audio = np.concatenate(chunks).astype(np.float32) / 32768
     if sr != SR:
@@ -61,6 +64,8 @@ async def main():
     g = parser.add_mutually_exclusive_group(required=True)
     g.add_argument("--say", action="append", help="fala de um turno (repita para vários turnos)")
     g.add_argument("--wav", action="append", help="arquivo de um turno (repita para vários turnos)")
+    parser.add_argument("--lang", action="append", choices=["pt", "en", "es"],
+                        help="idioma da fala sintetizada de cada --say (repita; o último vale para os seguintes)")
     parser.add_argument("--out", default="out_e2e.wav", help="out_e2e.wav -> out_e2e_1.wav, out_e2e_2.wav...")
     parser.add_argument(
         "--wait-idle", type=float, default=3.0,
@@ -73,7 +78,11 @@ async def main():
     )
     args = parser.parse_args()
 
-    turns = [await make_input(t, None) for t in args.say] if args.say else [await make_input(None, w) for w in args.wav]
+    langs = args.lang or ["pt"]
+    if args.say:
+        turns = [await make_input(t, None, langs[min(i, len(langs) - 1)]) for i, t in enumerate(args.say)]
+    else:
+        turns = [await make_input(None, w) for w in args.wav]
     for i, t in enumerate(turns, 1):
         print(f"Turno {i}: {len(t) / SR:.2f}s de fala")
     silence_block = bytes(BLOCK * 2)

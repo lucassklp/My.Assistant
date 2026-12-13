@@ -4,13 +4,15 @@ from typing import AsyncIterator
 import httpx
 
 import config
+import i18n
 
 
-async def synth_stream(text: str) -> AsyncIterator[tuple[int, bytes]]:
-    """Gera (sample_rate, pcm_int16_bytes) conforme o TTS produz o áudio."""
+async def synth_stream(text: str, language: str | None = None) -> AsyncIterator[tuple[int, bytes]]:
+    """Gera (sample_rate, pcm_int16_bytes) conforme o TTS produz o áudio. language: "pt" | "en" | "es"."""
     timeout = httpx.Timeout(120.0, connect=3.0)
     async with httpx.AsyncClient(timeout=timeout) as client:
-        async with client.stream("POST", f"{config.TTS_URL}/synthesize", json={"text": text}) as resp:
+        body = {"text": text, "language": language or i18n.current()}
+        async with client.stream("POST", f"{config.TTS_URL}/synthesize", json=body) as resp:
             resp.raise_for_status()
             sr = int(resp.headers["x-sample-rate"])
             carry = b""

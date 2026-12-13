@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#d6336c">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Minnie">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>Minnie</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icons/icon-192.png">
+  <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="/app.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="top">
+    <h1>Minnie</h1>
+    <label class="lang">
+      <span class="visually-hidden" data-i18n="language">Idioma</span>
+      <select id="lang" data-i18n-aria="language" aria-label="Idioma">
+        <option value="pt">Português</option>
+        <option value="en">English</option>
+        <option value="es">Español</option>
+      </select>
+    </label>
+    <span id="conn" class="conn" data-on="false" data-i18n="disconnected">desconectada</span>
+  </header>
+
+  <div id="insecure" class="banner warn" hidden>
+    <strong data-i18n="insecureTitle">Abra pelo HTTPS para usar o microfone e as notificações.</strong>
+    <span><span data-i18n="insecureStep1">1. Instale o certificado:</span>
+      <a id="ca-link" href="/ca.crt" data-i18n="insecureCa">baixar minnie-ca.crt</a></span>
+    <span><span data-i18n="insecureStep2">2. Depois abra</span>
+      <a id="https-link" href="#" data-i18n="insecureLink">o endereço HTTPS</a></span>
+  </div>
+  <button id="unlock" class="banner" hidden data-i18n="unlock">Toque aqui para ativar o som</button>
+
+  <main>
+    <section class="talk">
+      <p id="status" class="status" data-state="idle">Toque para falar</p>
+      <button id="talk" class="talk-btn" data-state="idle" aria-label="Falar com a Minnie" data-i18n-aria="talkAria">
+        <span class="ring"></span>
+        <span id="talk-label" class="talk-label">Falar</span>
+      </button>
+      <button id="stop" class="stop-btn" hidden>Parar</button>
+      <p id="mic-error" class="error" hidden></p>
+    </section>
+
+    <section class="chat" aria-live="polite">
+      <ol id="log" class="log"></ol>
+    </section>
+
+    <form id="text-form" class="text-form" autocomplete="off">
+      <input id="text" type="text" placeholder="Ou escreva um pedido…" enterkeyhint="send"
+             data-i18n-placeholder="textPlaceholder">
+      <button type="submit" aria-label="Enviar" data-i18n="send" data-i18n-aria="send">Enviar</button>
+    </form>
+    <div class="chips">
+      <button type="button" data-say="Que horas são?" data-i18n="chipTime" data-i18n-say="sayTime">Que horas são?</button>
+      <button type="button" data-say="Que dia é hoje?" data-i18n="chipDate" data-i18n-say="sayDate">Que dia é hoje?</button>
+      <button type="button" data-say="Quais são os meus alarmes?" data-i18n="chipAlarms"
+              data-i18n-say="sayAlarms">Meus alarmes</button>
+      <button type="button" data-fill="Toca " data-i18n="chipPlay" data-i18n-fill="fillPlay">Tocar música…</button>
+      <button type="button" data-fill="Alarme em " data-i18n="chipAlarm" data-i18n-fill="fillAlarm">Alarme em…</button>
+    </div>
+
+    <section class="card">
+      <h2 data-i18n="volume">Volume</h2>
+      <div class="volume">
+        <input id="volume" type="range" min="0" max="100" step="1" aria-label="Volume" data-i18n-aria="volume">
+        <output id="volume-out">70</output>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2 data-i18n="alarms">Alarmes</h2>
+        <span id="tz" class="muted"></span>
+      </div>
+      <ul id="alarms" class="alarms"></ul>
+      <p id="no-alarms" class="muted" data-i18n="noAlarms">Nenhum alarme.</p>
+      <form id="alarm-form" class="alarm-form">
+        <input id="alarm-when" type="datetime-local" required aria-label="Data e hora" data-i18n-aria="alarmWhen">
+        <input id="alarm-label" type="text" placeholder="Compromisso (opcional)" aria-label="Compromisso"
+               data-i18n-placeholder="alarmLabel" data-i18n-aria="alarmLabel">
+        <button type="submit" data-i18n="alarmCreate">Criar alarme</button>
+      </form>
+      <p id="alarm-error" class="error" hidden></p>
+    </section>
+
+    <section class="card">
+      <h2 data-i18n="notifications">Notificações</h2>
+      <p id="push-status" class="muted">Os alarmes chegam como notificação, mesmo com o app fechado.</p>
+      <div class="row">
+        <button id="push-enable" type="button" data-i18n="pushEnable">Ativar notificações</button>
+        <button id="push-test" type="button" class="secondary" hidden data-i18n="pushTest">Testar</button>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

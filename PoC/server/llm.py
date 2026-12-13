@@ -15,6 +15,7 @@ from datetime import datetime
 import httpx
 
 import config
+import i18n
 import timeparse
 
 log = logging.getLogger("llm")
@@ -117,15 +118,21 @@ def _strip_marker(text: str, flags: dict) -> str:
     return text
 
 
-async def stream_sentences(messages: list[dict], flags: dict | None = None) -> AsyncIterator[str]:
+async def stream_sentences(
+    messages: list[dict], flags: dict | None = None, lang: str | None = None
+) -> AsyncIterator[str]:
     """
-    messages no formato chat (sem o system prompt, que é adicionado aqui).
+    messages no formato chat (sem o system prompt, que é adicionado aqui, no idioma lang).
     Se a LLM marcar o fim da conversa, o marcador é removido do texto e flags["end"] vira True.
     """
     flags = {} if flags is None else flags
     tokens = _PROVIDERS[config.LLM_PROVIDER]
-    system = f"{config.SYSTEM_PROMPT} {config.CONVERSATION_PROMPT} {config.DATETIME_PROMPT}".strip()
-    system = system.replace("{now}", timeparse.context())
+    lang = lang or i18n.current()
+    system = " ".join([
+        i18n.t("SYSTEM_PROMPT", lang),
+        i18n.t("CONVERSATION_PROMPT", lang, marker=config.CONVERSATION_END_MARKER),
+        i18n.t("DATETIME_PROMPT", lang, now=timeparse.context(lang)),
+    ]).strip()
     full = [{"role": "system", "content": system}, *messages]
     buffer = ""
     try:
@@ -143,7 +150,7 @@ async def stream_sentences(messages: list[dict], flags: dict | None = None) -> A
     except Exception as exc:  # noqa: BLE001
         log.error("Falha no LLM (%s/%s): %s", config.LLM_PROVIDER, model_name(), exc)
         if not buffer.strip():
-            yield config.LLM_FALLBACK_TEXT
+            yield i18n.t("LLM_FALLBACK_TEXT", lang)
             return
     tail = _clean(_strip_marker(buffer, flags))
     if _speakable(tail):
@@ -161,13 +168,13 @@ async def complete(messages: list[dict]) -> str:
         return "".join([t async for t in tokens(client, messages)])
 
 
-async def extract_datetime(request: str) -> tuple[datetime | None, str]:
+async def extract_datetime(request: str, lang: str | None = None) -> tuple[datetime | None, str]:
     """
     Data/hora e compromisso de um pedido de agendamento, pela LLM: (quando, compromisso).
     quando = None se o pedido não diz quando (ou se a LLM falhar).
     """
     messages = [
-        {"role": "system", "content": config.DATETIME_EXTRACT_PROMPT.replace("{now}", timeparse.context())},
+        {"role": "system", "content": i18n.t("DATETIME_EXTRACT_PROMPT", lang, now=timeparse.context(lang))},
         {"role": "user", "content": request},
     ]
     try:

@@ -18,6 +18,7 @@ from transformers import AutoModelForRNNT, AutoProcessor
 from transformers.generation.streamers import BaseStreamer
 
 import config
+import i18n
 from stt.base import SAMPLE_RATE, StreamingSession, StreamingSTT
 
 log = logging.getLogger("stt.nemotron")
@@ -48,13 +49,14 @@ class _TokenCollector(BaseStreamer):
 
 
 class NemotronSession(StreamingSession):
-    def __init__(self, engine: "NemotronSTT"):
+    def __init__(self, engine: "NemotronSTT", language: str):
         self.e = engine
-        p = engine.processor
+        self.locale = i18n.get(language).stt
+        self.prompt_ids = engine.prompt_ids(self.locale)
         self.buffer = np.zeros(0, dtype=np.float32)
         self.mel_idx = None  # índice (em frames de mel) do próximo chunk; None = primeiro chunk ainda não saiu
         self.chunks: queue.Queue = queue.Queue()
-        self.collector = _TokenCollector(p)
+        self.collector = _TokenCollector(engine.processor)
         self.last_partial = ""
         self.error: Exception | None = None
         self.thread = threading.Thread(target=self._run, daemon=True)
@@ -75,7 +77,7 @@ class NemotronSession(StreamingSession):
             with torch.inference_mode():
                 e.model.generate(
                     input_features=gen,
-                    prompt_ids=e.prompt_ids,
+                    prompt_ids=self.prompt_ids,
                     num_lookahead_tokens=e.lookahead,
                     streamer=self.collector,
                 )
@@ -91,7 +93,7 @@ class NemotronSession(StreamingSession):
             sampling_rate=SAMPLE_RATE,
             is_streaming=True,
             is_first_audio_chunk=first,
-            language=config.NEMOTRON_LANGUAGE,
+            language=self.locale,
             return_tensors="pt",
         ).input_features[:, :n_frames, :]
         return feats.to(e.model.device, dtype=e.model.dtype)
@@ -148,12 +150,19 @@ class NemotronSTT(StreamingSTT):
         ).eval()
         self.lookahead = config.NEMOTRON_LOOKAHEAD
         self.processor.set_num_lookahead_tokens(self.lookahead)
-        self.prompt_ids = self.processor._resolve_prompt_ids(config.NEMOTRON_LANGUAGE, 1).to(self.model.device)
+        self._prompt_ids: dict[str, torch.Tensor] = {}
+        for lang in i18n.LANGUAGES.values():  # valida os locales já na carga
+            self.prompt_ids(lang.stt)
         log.info(
-            "Nemotron pronto: idioma=%s, latência de chunk=%dms",
-            config.NEMOTRON_LANGUAGE,
+            "Nemotron pronto: idiomas=%s, latência de chunk=%dms",
+            ", ".join(sorted(self._prompt_ids)),
             self.processor.streaming_latency_ms,
         )
 
-    def start(self) -> NemotronSession:
-        return NemotronSession(self)
+    def prompt_ids(self, locale: str) -> torch.Tensor:
+        if locale not in self._prompt_ids:
+            self._prompt_ids[locale] = self.processor._resolve_prompt_ids(locale, 1).to(self.model.device)
+        return self._prompt_ids[locale]
+
+    def start(self, language: str = "pt") -> NemotronSession:
+        return NemotronSession(self, language)

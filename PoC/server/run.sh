@@ -3,7 +3,9 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 UV="${UV:-$(command -v uv || echo "$HOME/.local/bin/uv")}"
-PORT="${PORT:-8765}"
+# a porta do .env vale aqui também (o config.py lê a mesma variável; o ambiente tem prioridade)
+[ -z "${PORT:-}" ] && [ -f .env ] && PORT="$(sed -n 's/^PORT=\([0-9]*\).*/\1/p' .env | tail -1)"
+export PORT="${PORT:-8765}"
 
 (cd tts_service && exec "$UV" run uvicorn app:app --host 127.0.0.1 --port 8766) &
 TTS_PID=$!

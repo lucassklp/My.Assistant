@@ -22,7 +22,14 @@ src/dialogs/wake_up_word_dialog.py + src/dialogs/search_dialog.py:
   estado playing, "Oi Minnie, para" / Enter / botão param, e qualquer outro pedido também a interrompe.
   Se ela estiver pensando/falando, o alarme espera a resposta terminar; música tocando é parada.
 
+  "Oi Minnie, troca para espanhol": i18n.set_language muda o idioma de todos os clientes (STT, voz, LLM,
+  respostas fixas e o PWA, que recebe {"type":"language"}) e a confirmação já sai no idioma novo.
+  O idioma vale a partir da próxima utterance: a que está em andamento termina no idioma antigo.
+
 Half-duplex: em thinking/speaking o áudio recebido é descartado.
+
+PWA (web/): "listen" (botão de falar) faz o mesmo que a wake word; "text" é um comando digitado.
+O servidor manda "say" com o texto de cada fala, e "alarms" quando a lista de alarmes muda.
 """
 import asyncio
 import json
@@ -37,11 +44,12 @@ from fastapi import WebSocket
 
 import alarms
 import config
+import i18n
 import llm
 import music
 import timeparse
 import tts_client
-from intents import Intent, find_wake_word, get_intent, normalize, number_to_words
+from intents import Intent, find_wake_word, get_intent, normalize, say_number
 from stt.base import SAMPLE_RATE, StreamingSession, StreamingSTT
 from vad import Endpointer
 
@@ -102,6 +110,18 @@ class Session:
         self.state = state
         await self.send_json({"type": "state", "value": state})
 
+    def spawn(self, coro) -> asyncio.Task:
+        """Tarefa em segundo plano da sessão (fica referenciada até terminar)."""
+        task = asyncio.create_task(coro)
+        self.background.add(task)
+        task.add_done_callback(self._task_done)
+        return task
+
+    def _task_done(self, task: asyncio.Task):
+        self.background.discard(task)
+        if not task.cancelled() and (exc := task.exception()) and self.connected:
+            log.error("erro numa tarefa da sessão: %r", exc)
+
     @property
     def connected(self) -> bool:
         return self.ws.client_state.name == "CONNECTED"
@@ -142,6 +162,7 @@ class Session:
             self.resampler = soxr.ResampleStream(sr, SAMPLE_RATE, 1, dtype="float32") if sr != SAMPLE_RATE else None
             self._track_volume(msg.get("volume"))
             log.info("cliente conectado: %s", msg)
+            await self.send_json({"type": "language", "value": i18n.current()})
         elif kind == "volume":  # resposta a set_volume
             if msg.get("ok", True):
                 self._track_volume(msg.get("value"))
@@ -149,6 +170,14 @@ class Session:
                 self.volume_reply.set_result(msg)
         elif kind == "playback_done":
             self.playback_done.set()
+        elif kind == "listen":  # botão de falar do PWA: o mesmo que a wake word
+            if self.state in ("idle", "playing"):
+                await self._wake()
+            elif self.state == "listening":
+                await self.send_json({"type": "play_sound", "name": "confirm"})
+                self._renew_deadline()
+        elif kind == "text":  # comando digitado no PWA
+            await self._on_text(str(msg.get("text", "")).strip())
         elif kind == "stop_music":  # Enter / botão no cliente
             if self.music_active:
                 log.info("%s parado pelo cliente", "alarme" if self.alarm_ringing else "música")
@@ -186,7 +215,7 @@ class Session:
             pcm = self.resampler.resample_chunk(pcm)
         for kind, audio in self.endpointer.process(pcm):
             if kind == "start":
-                self.utt = self.stt.start()
+                self.utt = self.stt.start(i18n.current())
                 self.utt_t0 = time.monotonic()
                 self.woke_in_utt = False
                 await self._feed(audio)
@@ -207,9 +236,7 @@ class Session:
     def _discard_utt(self):
         utt, self.utt = self.utt, None
         self.endpointer.reset()
-        task = asyncio.create_task(asyncio.to_thread(utt.finalize))  # libera a thread do STT
-        self.background.add(task)
-        task.add_done_callback(self.background.discard)
+        self.spawn(asyncio.to_thread(utt.finalize))  # libera a thread do STT
 
     async def _feed(self, audio: np.ndarray):
         partial = await asyncio.to_thread(self.utt.feed, audio)
@@ -265,9 +292,22 @@ class Session:
             return
         await self._command(text)
 
+    async def _on_text(self, text: str):
+        if not text or self.state not in MIC_STATES:
+            return
+        log.info("texto: %r", text)
+        if self.utt:
+            self._discard_utt()
+        self.endpointer.reset()
+        await self.send_json({"type": "transcript", "text": text})
+        if not self.in_conversation:
+            self.in_conversation = True
+            self.history.clear()
+        await self._command(text)
+
     async def _command(self, text: str):
         if self.music_active:
-            intent = get_intent(text)
+            intent = get_intent(text, i18n.current())
             if intent.matches(Intent.VOLUME):
                 await self._volume_during_music(intent)
                 return
@@ -320,14 +360,17 @@ class Session:
         next_state = "idle"  # listening = continua a conversa; playing = música começou
         try:
             await self.set_state("thinking")
-            intent = get_intent(text)
-            log.info("comando: %r (intent %s)", text, intent.intent.name)
+            lang = i18n.current()
+            intent = get_intent(text, lang)
+            log.info("comando [%s]: %r (intent %s)", lang, text, intent.intent.name)
             awaiting_alarm, self.awaiting_alarm = self.awaiting_alarm, None
             if self.awaiting_music_query and intent.intent not in (Intent.PLAY, Intent.VOLUME):
                 self.awaiting_music_query = False
                 next_state = await self._play(text, text, t0)  # resposta a "Qual música você quer ouvir?"
             elif awaiting_alarm and intent.matches(Intent.UNRECOGNIZED):  # resposta a "Para quando?"
                 next_state = await self._set_alarm(text, "answer", flags, t0, awaiting_alarm)
+            elif intent.matches(Intent.LANGUAGE):
+                next_state = await self._switch_language(text, intent.parameters[0], flags, t0)
             elif intent.matches(Intent.TIME):
                 next_state = await self._tell_time(text, intent.parameters[0], flags, t0)
             elif intent.matches(Intent.ALARM):
@@ -363,6 +406,7 @@ class Session:
 
     async def _tts_to_client(self, text: str, t0: float, first_audio: bool) -> bool:
         """Sintetiza e manda uma fala; devolve o novo first_audio (False depois do 1º áudio)."""
+        await self.send_json({"type": "say", "text": text})  # o PWA mostra o que ela fala
         started = False
         async for sr, pcm in tts_client.synth_stream(text):
             if not started:
@@ -463,24 +507,24 @@ class Session:
     async def _change_volume(self, text: str, param: str, flags: dict, t0: float) -> str:
         self.history.append({"role": "user", "content": text})
         if not param:
-            await self._say(config.VOLUME_ASK_TEXT, t0)
+            await self._say(i18n.t("VOLUME_ASK_TEXT"), t0)
             return "listening" if self.in_conversation else "idle"
         if param == "0":
-            await self._say(config.VOLUME_MUTE_TEXT, t0)  # antes de zerar, senão ninguém ouve
+            await self._say(i18n.t("VOLUME_MUTE_TEXT"), t0)  # antes de zerar, senão ninguém ouve
         value = await self._request_volume(param)
         if value is None:
-            await self._say(config.VOLUME_ERROR_TEXT, t0)
+            await self._say(i18n.t("VOLUME_ERROR_TEXT"), t0)
             return "idle"
         if param == "?":
-            reply = config.VOLUME_QUERY_TEXT
+            reply = "VOLUME_QUERY_TEXT"
         elif param == "0":
             reply = ""
         elif value >= 100:
-            reply = config.VOLUME_MAX_TEXT
+            reply = "VOLUME_MAX_TEXT"
         else:
-            reply = config.VOLUME_DONE_TEXT
-        if reply:
-            await self._say(reply.format(value=number_to_words(value)), t0)  # o TTS lê mal os dígitos
+            reply = "VOLUME_DONE_TEXT"
+        if reply:  # por extenso: o TTS lê mal os dígitos
+            await self._say(i18n.t(reply, value=say_number(value, i18n.current())), t0)
         flags["end_reason"] = "volume ajustado"
         return "idle"  # comando resolvido: não fica esperando outra fala
 
@@ -500,6 +544,16 @@ class Session:
             await self.send_json({"type": "duck", "value": 1.0})
         await self.set_state("playing")
 
+    # --- idioma -------------------------------------------------------------------
+    async def _switch_language(self, text: str, code: str, flags: dict, t0: float) -> str:
+        """"troca para espanhol": muda o idioma de todos (main.py avisa os clientes) e confirma no idioma novo."""
+        changed = i18n.set_language(code)
+        self.history.clear()  # a conversa até aqui estava no idioma antigo
+        self.history.append({"role": "user", "content": text})
+        await self._say(i18n.t("LANGUAGE_CHANGED_TEXT" if changed else "LANGUAGE_SAME_TEXT", code), t0)
+        flags["end_reason"] = "idioma trocado"
+        return "idle"
+
     # --- horas e alarmes -----------------------------------------------------------
     async def _tell_time(self, text: str, what: str, flags: dict, t0: float) -> str:
         self.history.append({"role": "user", "content": text})
@@ -515,16 +569,23 @@ class Session:
         | "answer" (resposta a "Para quando?"; pending = (pedido original, compromisso)).
         """
         ref = timeparse.now()
-        parsed = timeparse.parse(text, ref)
+        lang = i18n.current()
+        parsed = timeparse.parse(text, ref, lang)
         if parsed.when is None and kind == "maybe":  # "me lembra quem foi Pelé"
-            return await self._answer_llm(text, flags, t0)
+            if lang == "pt":
+                return await self._answer_llm(text, flags, t0)
+            # em inglês/espanhol o parser local só entende durações: "remind me tomorrow at 10" vai para a LLM
+            when, label = await llm.extract_datetime(text, lang)
+            if when is None:
+                return await self._answer_llm(text, flags, t0)
+            parsed = timeparse.Parsed(when, label)
         self.history.append({"role": "user", "content": text})
         label = (pending[1] if pending else "") or parsed.label
         when, relative = parsed.when, parsed.relative
         if when is None:
             # o parser local não entendeu: a LLM tenta ("no fim de semana que vem de tarde")
             request = f"{pending[0]} — {text}" if pending else text
-            when, llm_label = await llm.extract_datetime(request)
+            when, llm_label = await llm.extract_datetime(request, lang)
             log.info("LLM: %s, %r (+%.2fs)", when, llm_label, time.perf_counter() - t0)
             label = (pending[1] if pending else "") or llm_label
             relative = None
@@ -534,21 +595,21 @@ class Session:
             if when is None:
                 self.awaiting_alarm = pending or (text, label)
                 self.in_conversation = True
-                await self._say(config.ALARM_ASK_TEXT, t0)
+                await self._say(i18n.t("ALARM_ASK_TEXT"), t0)
                 return "listening"
         if parsed.past or when <= ref:
-            await self._say(config.ALARM_PAST_TEXT, t0)
+            await self._say(i18n.t("ALARM_PAST_TEXT"), t0)
             return "listening" if self.in_conversation else "idle"
 
         alarms.store.add(when.timestamp(), label)
         if relative is not None and relative < 6 * 3600:
-            duration = timeparse.say_duration(relative)
-            reply = (config.ALARM_SCHEDULED_TEXT.format(label=label, when=f"daqui a {duration}") if label
-                     else config.ALARM_SET_RELATIVE_TEXT.format(duration=duration))
+            duration = timeparse.say_duration(relative, lang)
+            reply = (i18n.t("ALARM_SCHEDULED_RELATIVE_TEXT", label=label, duration=duration) if label
+                     else i18n.t("ALARM_SET_RELATIVE_TEXT", duration=duration))
         else:
-            spoken = timeparse.say_when(when, ref)
-            reply = (config.ALARM_SCHEDULED_TEXT.format(label=label, when=spoken) if label
-                     else config.ALARM_SET_TEXT.format(when=spoken))
+            spoken = timeparse.say_when(when, ref, lang)
+            reply = (i18n.t("ALARM_SCHEDULED_TEXT", label=label, when=spoken) if label
+                     else i18n.t("ALARM_SET_TEXT", when=spoken))
         await self._say(reply, t0)
         flags["end_reason"] = "alarme criado"
         return "idle"
@@ -556,42 +617,51 @@ class Session:
     @staticmethod
     def _describe_alarm(alarm: alarms.Alarm, ref) -> str:
         spoken = timeparse.say_when(datetime.fromtimestamp(alarm.at, timeparse.TZ), ref)
-        return f"{alarm.label}, {spoken}" if alarm.label else f"alarme {spoken}"
+        return i18n.t("ALARM_ITEM_LABEL", label=alarm.label, when=spoken) if alarm.label else i18n.t(
+            "ALARM_ITEM", when=spoken)
+
+    @staticmethod
+    def _count(n: int) -> str:
+        """Quantidade de alarmes por extenso ("alarma" é feminino em espanhol: "dos alarmas", "veintiuna")."""
+        lang = i18n.current()
+        return say_number(n, lang, feminine=lang == "es")
 
     async def _list_alarms(self, text: str, t0: float) -> str:
         self.history.append({"role": "user", "content": text})
         pending = alarms.store.pending()
         if not pending:
-            await self._say(config.ALARM_NONE_TEXT, t0)
+            await self._say(i18n.t("ALARM_NONE_TEXT"), t0)
         else:
             ref = timeparse.now()
             n = len(pending)
             items = [self._describe_alarm(a, ref) for a in pending[:5]]
             if n > 5:
-                items.append(f"e mais {number_to_words(n - 5)}")
-            count = "um alarme" if n == 1 else f"{number_to_words(n)} alarmes"
-            await self._say(f"Você tem {count}: " + "; ".join(items) + ".", t0)
+                items.append(i18n.t("ALARM_LIST_MORE", n=self._count(n - 5)))
+            count = i18n.t("ALARM_COUNT_ONE") if n == 1 else i18n.t("ALARM_COUNT_MANY", n=self._count(n))
+            await self._say(i18n.t("ALARM_LIST_TEXT", count=count, items="; ".join(items)), t0)
         return "listening" if self.in_conversation else "idle"  # dá para emendar "cancela o próximo"
 
     async def _cancel_alarms(self, text: str, which: str, flags: dict, t0: float) -> str:
         self.history.append({"role": "user", "content": text})
         removed = alarms.store.cancel(which)
         if not removed:
-            await self._say(config.ALARM_NONE_TEXT, t0)
+            await self._say(i18n.t("ALARM_NONE_TEXT"), t0)
         else:
-            what = (f"{number_to_words(len(removed))} alarmes" if len(removed) > 1
-                    else self._describe_alarm(removed[0], timeparse.now()))
-            if len(removed) == 1 and not removed[0].label:
-                what = f"o {what}"
-            await self._say(config.ALARM_CANCELED_TEXT.format(what=what), t0)
+            alarm = removed[0]
+            if len(removed) > 1:
+                what = i18n.t("ALARM_CANCELED_MANY", n=self._count(len(removed)))
+            elif alarm.label:
+                what = self._describe_alarm(alarm, timeparse.now())
+            else:
+                spoken = timeparse.say_when(datetime.fromtimestamp(alarm.at, timeparse.TZ), timeparse.now())
+                what = i18n.t("ALARM_CANCELED_ONE", when=spoken)
+            await self._say(i18n.t("ALARM_CANCELED_TEXT", what=what), t0)
         flags["end_reason"] = "alarme cancelado"
         return "idle"
 
     def ring_alarm(self, alarm: alarms.Alarm):
         """Chamado pelo agendador (alarms.run_scheduler) na hora do alarme."""
-        task = asyncio.create_task(self._ring(alarm))
-        self.background.add(task)
-        task.add_done_callback(self.background.discard)
+        self.spawn(self._ring(alarm))
 
     async def _ring(self, alarm: alarms.Alarm):
         while self.connected and self.state not in MIC_STATES:  # pensando/falando: espera a resposta acabar
@@ -622,13 +692,13 @@ class Session:
         keep = "listening" if self.in_conversation else "idle"
         if not query:
             self.awaiting_music_query = True
-            await self._say(config.MUSIC_ASK_TEXT, t0)
+            await self._say(i18n.t("MUSIC_ASK_TEXT"), t0)
             return keep
 
         track = await asyncio.to_thread(music.search, query)
         if not track:
             log.info("música não encontrada: %r (+%.2fs)", query, time.perf_counter() - t0)
-            await self._say(config.MUSIC_NOT_FOUND_TEXT, t0)
+            await self._say(i18n.t("MUSIC_NOT_FOUND_TEXT"), t0)
             return keep
         title = music.spoken_title(track.title)
         log.info("música: %r -> %s %r (+%.2fs)", query, track.id, track.title, time.perf_counter() - t0)
@@ -637,7 +707,7 @@ class Session:
         pcm_q: asyncio.Queue = asyncio.Queue()
         producer = asyncio.create_task(self._fill_music(track, pcm_q))
         try:
-            announce = config.MUSIC_ANNOUNCE_TEXT.format(title=title)
+            announce = i18n.t("MUSIC_ANNOUNCE_TEXT", title=title)
             self.history.append({"role": "assistant", "content": announce})
             first_audio = await self._tts_to_client(announce, t0, True)
             first = await asyncio.wait_for(pcm_q.get(), timeout=MUSIC_FIRST_PCM_TIMEOUT_S)
@@ -648,7 +718,7 @@ class Session:
             if isinstance(exc, asyncio.CancelledError):
                 raise
             log.error("falha ao tocar %s: %s", track.id, exc)
-            await self._say(config.MUSIC_ERROR_TEXT, t0)
+            await self._say(i18n.t("MUSIC_ERROR_TEXT"), t0)
             return keep
         log.info("1º PCM da música em %.2fs após o fim da fala%s", time.perf_counter() - t0,
                  "" if first_audio is False else " (anúncio sem áudio)")

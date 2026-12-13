@@ -9,21 +9,23 @@ import logging
 import numpy as np
 
 import config
+import i18n
 from stt.base import SAMPLE_RATE, StreamingSession, StreamingSTT
 
 log = logging.getLogger("stt.whisper")
 
 
 class WhisperSession(StreamingSession):
-    def __init__(self, engine: "WhisperSTT"):
+    def __init__(self, engine: "WhisperSTT", language: str):
         self.e = engine
+        self.language = i18n.get(language).whisper
         self.buffer = np.zeros(0, dtype=np.float32)
         self.next_partial_at = int(config.WHISPER_PARTIAL_INTERVAL_S * SAMPLE_RATE)
         self.last_partial = ""
 
     def _transcribe(self, audio: np.ndarray) -> str:
         segments, _ = self.e.model.transcribe(
-            audio, language="pt", beam_size=1, vad_filter=False, condition_on_previous_text=False
+            audio, language=self.language, beam_size=1, vad_filter=False, condition_on_previous_text=False
         )
         return " ".join(s.text.strip() for s in segments).strip()
 
@@ -56,5 +58,5 @@ class WhisperSTT(StreamingSTT):
         )
         log.info("Whisper pronto.")
 
-    def start(self) -> WhisperSession:
-        return WhisperSession(self)
+    def start(self, language: str = "pt") -> WhisperSession:
+        return WhisperSession(self, language)

@@ -1,6 +1,6 @@
 # PoC: Pi como cliente leve, PC como servidor de IA
 
-O projeto principal (`src/`) roda tudo no Raspberry Pi. Nesta PoC, o Pi só **captura o microfone e toca o áudio**. O processamento pesado roda no PC (RTX 3060 12GB) da mesma rede.
+O projeto principal (`src/`) roda tudo no Raspberry Pi. Nesta PoC, o Pi só **captura o microfone e toca o áudio**. O processamento pesado roda no PC (RTX 3060 12GB) da mesma rede. O mesmo servidor também serve um **PWA** para o celular, com botão de falar, alarmes e push notification (ver [PWA](#pwa-celular)).
 
 ```
  Raspberry Pi (client/)                         PC (server/)
@@ -17,7 +17,7 @@ O projeto principal (`src/`) roda tudo no Raspberry Pi. Nesta PoC, o Pi só **ca
 | Etapa | Tecnologia | Observações |
 |---|---|---|
 | Fim de fala | Silero VAD | 600ms de silêncio encerram a frase |
-| STT | NVIDIA Nemotron 3.5 ASR Streaming 0.6B (pt-BR) | Streaming real: parciais a cada 320ms e transcrição final ~100ms após o fim da fala |
+| STT | NVIDIA Nemotron 3.5 ASR Streaming 0.6B (pt-BR, en-US, es-ES) | Streaming real: parciais a cada 320ms e transcrição final ~100ms após o fim da fala |
 | LLM | Ollama local ou OpenRouter (`LLM_PROVIDER`) | Os dois em streaming. A resposta é quebrada em frases (`.`, `!`, `?`) conforme os tokens chegam, e cada frase vai direto para o TTS |
 | TTS | Qwen3-TTS 1.7B + [faster-qwen3-tts](https://pypi.org/project/faster-qwen3-tts/) (CUDA graphs) | Clona `voices/minnie_ref.wav`. Primeiro áudio em ~350ms, ~1.7x mais rápido que o tempo real |
 
@@ -33,11 +33,20 @@ PoC/
     confirm.wav
     requirements.txt
   server/                 # roda no PC
-    main.py               # FastAPI: /ws e /health
+    main.py               # FastAPI: /ws, /health, a API e os arquivos do PWA
+    web_api.py            # API do PWA: /api/language, /api/alarms, /api/push/*, /ca.crt
+    i18n.py               # idioma atual (data/settings.json), textos e prompts em pt/en/es
+    lang_en.py lang_es.py # comandos, números e datas faladas em inglês e espanhol
+    push.py               # push notification (Web Push/VAPID) dos alarmes
+    tls.py                # CA local + certificado e o proxy HTTPS (:8443) para o PWA
+    web/                  # o PWA (HTML/CSS/JS puro, sem build)
+      index.html  app.css  app.js  i18n.js  audio.js  mic-worklet.js  sw.js  manifest.webmanifest
+      sounds/confirm.wav
+      icons/              # ícones do app (ver "Ícones")
     session.py            # máquina de estados (idle → listening → thinking → speaking / playing)
     vad.py  intents.py  llm.py  tts_client.py  config.py
     music.py              # busca no YouTube (yt-dlp), toca enquanto baixa (ffmpeg), cache
-    timeparse.py          # entende datas/horas faladas e as fala por extenso (fuso TIMEZONE)
+    timeparse.py          # entende datas/horas faladas (português) e as fala por extenso (fuso TIMEZONE)
     alarms.py             # alarmes em data/alarms.json, agendador e a musiquinha
     stt/                  # nemotron.py (padrão), whisper.py (fallback)
     scripts/test_stt.py   # STT em streaming a partir de um .wav
@@ -70,8 +79,10 @@ Na primeira execução são baixados o Nemotron (~2.4GB), o Qwen3-TTS Base (~4GB
 Liberar a porta no firewall (Fedora):
 
 ```bash
-sudo firewall-cmd --add-port=8765/tcp --permanent && sudo firewall-cmd --reload
+sudo firewall-cmd --add-port=8765/tcp --add-port=8443/tcp --permanent && sudo firewall-cmd --reload
 ```
+
+A 8443 é o HTTPS do PWA.
 
 O IP do PC (hoje `192.168.1.229`) vem do DHCP. Vale reservá-lo no roteador para não precisar mudar o cliente.
 
@@ -182,6 +193,58 @@ Cada conversa nova começa sem histórico. Para o cliente, o modo conversa é s�
 - **Na hora marcada** toca uma musiquinha de `ALARM_DURATION_S` (10s), sintetizada no servidor: uma caixinha de música, sem arquivo de áudio. Por enquanto ela não fala o compromisso. A musiquinha usa o mesmo caminho da música (`kind:"alarm"`), então "Oi Minnie, para" (ou "desliga o alarme"), o Enter e o botão a param. "Oi Minnie, <outro pedido>" também a interrompe e é respondido. Se a Minnie estiver pensando ou falando, o alarme espera a resposta terminar. Se uma música estiver tocando, ela é parada.
 - **Persistência:** os alarmes ficam em `data/alarms.json` (`ALARMS_FILE`) e sobrevivem a reinícios do servidor. Eles são do servidor, não da conexão: tocam em todos os clientes conectados. Se nenhum Pi estiver conectado na hora, o alarme toca quando um conectar, desde que o atraso não passe de `ALARM_MISSED_GRACE_S` (10 min). Depois disso, é descartado.
 
+### Idiomas
+
+A Minnie fala **português, inglês e espanhol**. Para trocar:
+
+```
+Olá Minnie
+Trocar para espanhol
+→ "Listo, ahora hablo español."
+```
+
+- **Pedidos de troca** (em qualquer idioma, porque logo depois da troca o STT ainda pode estar no idioma antigo): "troca para espanhol", "muda o idioma para inglês", "fala em inglês comigo", "switch to Spanish", "speak Portuguese", "change the language to English", "cambia a inglés", "habla portugués", "en español, por favor". A frase precisa ser só o pedido: "como se diz obrigado em inglês?" continua indo para a LLM.
+- **O que muda:** o STT (Nemotron `pt-BR` / `en-US` / `es-ES`, ou `STT_LOCALE_PT/EN/ES`), a voz (Qwen3-TTS em `Portuguese` / `English` / `Spanish`), o prompt da LLM, as respostas fixas e o PWA. A troca vale a partir da próxima fala e a confirmação já sai no idioma novo.
+- **O idioma é global:** vale para o Pi e para todos os celulares, e fica salvo em `data/settings.json`, sobrevivendo a reinícios. O seletor no topo do PWA também troca para todos. `DEFAULT_LANGUAGE` é só o idioma da 1ª execução.
+- **Wake word:** os cumprimentos dos 3 idiomas valem sempre, somados a `WAKE_GREETINGS`: "Oi/Olá/E aí Minnie", "Hey/Hi/Hello Minnie", "Hola/Oye Minnie".
+- **Comandos em inglês e espanhol** (`lang_en.py`, `lang_es.py`): horas e data ("what time is it?", "¿qué día es hoy?"), volume ("turn it down a bit", "volume to 30", "mute", "sube el volumen", "volumen a treinta", "silencio"), música ("play Bohemian Rhapsody", "pon Despacito", "stop", "para la música") e alarmes ("set a timer for 5 minutes", "remind me to call mom in 20 minutes", "alarma en diez minutos", "¿cuáles son mis alarmas?", "cancela la próxima alarma"). O parser local desses idiomas só entende **durações** ("in 10 minutes", "en media hora"). Horários e datas ("tomorrow at 7 am", "el miércoles a las 10") vão para a LLM, como acontece no português com o que o `timeparse.py` não entende (+1,5 a 3s).
+- **Voz:** sem nada a fazer, a voz clonada de `minnie_ref.wav` fala os outros idiomas, mas com um pouco de sotaque. Para um sotaque nativo, gere uma referência por idioma, que o TTS usa se existir: `uv run python design_voice.py --name minnie_en --language English --instruct "..." --text "..."` (cria `voices/minnie_en_ref.wav`). O mesmo vale para `minnie_es` com `--language Spanish`.
+- **Textos:** as frases fixas e os prompts estão em `i18n.py` e podem ser trocados no `.env` com o sufixo do idioma (`VOLUME_DONE_TEXT_ES=...`, `SYSTEM_PROMPT_EN=...`). Sem sufixo, valem só para o português, como antes.
+
+## PWA (celular)
+
+O servidor serve um app em `http://PC:8765/` e, com HTTPS, em `https://PC:8443/`. Ele sobe junto com o `./run.sh`, sem build e sem outro processo. O app é **mais um cliente**, como o Pi: a voz, a música e os alarmes tocam no celular.
+
+- **Botão Falar:** faz o mesmo que a wake word. Toca o *confirm*, ela ouve e responde, e a conversa continua com o mic aberto até ela voltar a `idle`. O mic só é enviado no estado `listening` (no celular não há wake word).
+- **Caixa de texto e atalhos:** comandos digitados seguem o mesmo caminho da voz ("toca Djavan", "alarme em 10 minutos", "abaixa o volume para 30"...). O que a Minnie fala aparece na conversa.
+- **Parar:** aparece com música ou alarme tocando.
+- **Idioma:** o seletor no topo troca o idioma da Minnie para todos os clientes. A interface acompanha a troca, venha ela do seletor, da voz no Pi ou de outro celular.
+- **Volume:** o slider e os comandos de volume ajustam o ganho do app (guardado no aparelho), não o mixer do Pi.
+- **Alarmes:** lista com cancelar e criação por data/hora + compromisso. A lista se atualiza sozinha quando um alarme é criado por voz, por qualquer cliente. Os horários são do `TIMEZONE` do servidor; se o fuso do celular for outro, o app avisa.
+- **Notificações:** "Ativar notificações" inscreve o aparelho. Na hora do alarme, o servidor manda um push para todos os aparelhos inscritos, **mesmo com o app fechado e mesmo sem nenhum cliente conectado**. Tocar na notificação abre o app. O push passa pelo serviço do navegador (FCM no Chrome, Apple no iPhone), então o PC precisa de internet. "Testar" manda uma notificação na hora.
+
+### HTTPS: instalar a CA no celular (uma vez)
+
+Mic, service worker e push só funcionam em HTTPS (ou em `localhost`). Na 1ª execução, o servidor cria uma CA local em `data/certs/` e um certificado para `localhost`, o hostname e o IP da LAN. O certificado é refeito sozinho se o IP mudar; a CA continua a mesma. O log mostra os endereços:
+
+```
+[main] PWA em https://192.168.1.229:8443 (CA para o celular: http://192.168.1.229:8765/ca.crt)
+```
+
+1. No celular, abra `http://IP:8765/ca.crt` e instale:
+   - **Android:** Configurações → Segurança → Criptografia e credenciais → Instalar um certificado → Certificado de CA → `minnie-ca.crt`.
+   - **iPhone:** permita o download do perfil. Depois, Ajustes → Geral → VPN e Gerenciamento de Dispositivos → instalar o perfil, e ligue a confiança em Ajustes → Geral → Sobre → Ajustes de Confiança de Certificados.
+2. Abra `https://IP:8443` e adicione à tela inicial (Chrome: menu → Instalar app; Safari: Compartilhar → Adicionar à Tela de Início).
+3. Abra pelo ícone e toque em **Ativar notificações**. **No iPhone, o push só funciona com o app aberto pela tela inicial** (iOS 16.4+).
+
+Configuração no `.env`: `HTTPS_PORT` (0 desliga), `HTTPS_HOSTS` (nomes/IPs extras no certificado), `PUSH_SUBJECT` (contato `mailto:` exigido pelos serviços de push). As chaves VAPID e as assinaturas ficam em `data/`. **Não há autenticação:** qualquer pessoa na rede local consegue abrir o app.
+
+O HTTPS é um proxy TLS dentro do próprio servidor, que repassa para a porta 8765. Por isso tudo fica num processo só (mesmas sessões, alarmes e STT), e o Pi continua em `ws://:8765` sem mudança.
+
+### Ícones
+
+Coloque em `server/web/icons/` (o manifest e o HTML já apontam para eles): `icon-192.png` (192×192), `icon-512.png` (512×512), `icon-512-maskable.png` (512×512 com margem de segurança, para o Android recortar), `apple-touch-icon.png` (180×180, iPhone) e, opcionalmente, `badge-96.png` (96×96 monocromático com fundo transparente, para a barra de notificações do Android). Sem os ícones o app funciona, mas o Chrome pode não oferecer "Instalar app" e a notificação usa o ícone padrão.
+
 ## Testes sem microfone
 
 ```bash
@@ -207,7 +270,10 @@ uv run python scripts/test_e2e.py --say "Oi Minnie, coloca um alarme daqui a tri
 | cliente → servidor | binário: PCM int16 mono do microfone (só em `idle`/`listening`/`playing`) |
 | cliente → servidor | `{"type":"playback_done"}` quando termina de tocar a resposta |
 | cliente → servidor | `{"type":"stop_music"}` (Enter / botão) |
-| cliente → servidor | `{"type":"volume","ok":true,"value":30,"backend":"amixer 'Master'"}` (resposta ao `set_volume`; com erro: `"ok":false,"error":...`) |
+| cliente → servidor | `{"type":"volume","ok":true,"value":30,"backend":"amixer 'Master'"}` (resposta ao `set_volume`; com erro: `"ok":false,"error":...`; o PWA também manda sem ser pedido, quando o slider muda) |
+| cliente → servidor | `{"type":"listen"}` (PWA, botão de falar): o mesmo que a wake word |
+| cliente → servidor | `{"type":"text","text":"..."}` (PWA): comando digitado, tratado como uma fala depois da wake word |
+| servidor → cliente | `{"type":"language","value":"pt｜en｜es"}` (logo depois do `hello` e quando o idioma muda) |
 | servidor → cliente | `{"type":"state","value":"idle｜listening｜thinking｜speaking｜playing"}` |
 | servidor → cliente | `{"type":"partial","text":...}` / `{"type":"transcript","text":...}` |
 | servidor → cliente | `{"type":"play_sound","name":"confirm"}` |
@@ -217,6 +283,10 @@ uv run python scripts/test_e2e.py --say "Oi Minnie, coloca um alarme daqui a tri
 | servidor → cliente | `{"type":"duck","value":0.2}` / `1.0` (volume da música) e `{"type":"stop_audio"}` (descarta o que falta tocar) |
 | servidor → cliente | `{"type":"set_volume","value":30}` ou `{"type":"set_volume","delta":-10}` (volume de saída do Pi, 0-100) |
 | servidor → cliente | `{"type":"response_end"}` |
+| servidor → cliente | `{"type":"say","text":...}` (o texto de cada fala da Minnie, antes do áudio) |
+| servidor → cliente | `{"type":"alarms","items":[{"id","at","label","spoken"}]}` (a lista mudou) |
+
+O cliente do Pi ignora `say`, `alarms` e `language`. O PWA também troca o idioma por `POST /api/language {"language":"es"}`.
 
 Half-duplex: enquanto a assistente pensa ou fala, o microfone não é enviado. Isso evita que ela ouça a própria voz, já que o ReSpeaker 2-mic não tem cancelamento de eco.
 
@@ -225,4 +295,5 @@ Half-duplex: enquanto a assistente pensa ou fala, o microfone não é enviado. I
 - O fallback `STT_ENGINE=whisper` (`uv sync --extra whisper`) foi escrito mas **não testado**.
 - O cliente foi testado no PC (conexão + microfone a 44.1kHz). A reprodução no ReSpeaker do Pi ainda precisa ser validada. Se o dispositivo não aceitar 24kHz, o cliente reamostra para a taxa padrão dele.
 - Sem barge-in: não dá para interromper a resposta.
+- PWA: o push só foi testado contra um serviço de push simulado (criptografia, VAPID e remoção da assinatura expirada). A entrega real pelo FCM/Apple ainda precisa ser validada num celular.
 - O streaming do Nemotron no transformers é marcado como experimental pela Hugging Face.

@@ -7,6 +7,10 @@ Uso:
     uv run python design_voice.py
     uv run python design_voice.py --instruct "..." --seed 7
     uv run python design_voice.py --candidates 4   # gera várias opções para escolher
+    # voz de referência própria de um idioma (opcional; sem ela a voz em português é clonada no idioma)
+    uv run python design_voice.py --name minnie_en --language English \
+        --instruct "Young, high-pitched, sweet cartoon girl voice, cheerful and expressive." \
+        --text "Hi! It's so good to see you. I'm your assistant, and I'm ready to help you with anything today."
 """
 import argparse
 import os
@@ -37,6 +41,7 @@ def main():
     parser.add_argument("--candidates", type=int, default=1, help="Quantas variações gerar")
     parser.add_argument("--seed", type=int, default=None, help="Seed para reprodutibilidade")
     parser.add_argument("--model", default="Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign")
+    parser.add_argument("--language", default="Portuguese", help="Portuguese | English | Spanish")
     args = parser.parse_args()
 
     voices_dir = os.path.join(HERE, "voices")
@@ -50,7 +55,7 @@ def main():
         seed = (args.seed if args.seed is not None else 1234) + i
         torch.manual_seed(seed)
         wavs, sr = model.generate_voice_design(
-            text=args.text, language="Portuguese", instruct=args.instruct
+            text=args.text, language=args.language, instruct=args.instruct
         )
         path = os.path.join(voices_dir, f"{args.name}_candidate_{i}.wav")
         sf.write(path, wavs[0], sr)

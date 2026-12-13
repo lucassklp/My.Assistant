@@ -7,6 +7,9 @@ Os casos comuns são resolvidos aqui, sem latência; o que este parser não ente
 manda para a LLM (llm.extract_datetime).
 
 Falar (say_*): por extenso, porque o TTS lê mal os dígitos ("às dez e trinta", "dois mil e vinte e seis").
+
+Tudo aqui é do português; com lang="en"/"es" as funções repassam para lang_en.py / lang_es.py
+(lang=None = o idioma atual, i18n.current()).
 """
 import re
 from dataclasses import dataclass
@@ -14,6 +17,7 @@ from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import config
+import i18n
 from intents import ALARM_CMD_RE, _NUMBER_WORDS, _V_PREFIX, _V_SUFFIX, normalize, number_to_words
 
 TZ = ZoneInfo(config.TIMEZONE)
@@ -103,7 +107,8 @@ class Parsed:
 class _Text:
     """Texto normalizado + de qual palavra original veio cada palavra (para recuperar os acentos)."""
 
-    def __init__(self, text: str):
+    def __init__(self, text: str, edge_start: set[str] = _EDGE_START, edge_end: set[str] = _EDGE_END):
+        self.edge_start, self.edge_end = edge_start, edge_end
         self.orig = text.split()
         words, origin = [], []
         for i, tok in enumerate(self.orig):
@@ -134,9 +139,9 @@ class _Text:
     def leftover(self) -> str:
         """Palavras não consumidas (o compromisso), sem as de ligação nas pontas, com o texto original."""
         keep = [i for i, s in enumerate(self.starts) if self.free(s, s + len(self.words[i]))]
-        while keep and self.words[keep[0]] in _EDGE_START:
+        while keep and self.words[keep[0]] in self.edge_start:
             keep.pop(0)
-        while keep and self.words[keep[-1]] in _EDGE_END:
+        while keep and self.words[keep[-1]] in self.edge_end:
             keep.pop()
         if keep and keep[-1] - keep[0] + 1 != len(keep):  # buracos: só a 1ª sequência contínua
             run = [keep[0]]
@@ -145,7 +150,7 @@ class _Text:
                     break
                 run.append(i)
             keep = run
-            while keep and self.words[keep[-1]] in _EDGE_END:
+            while keep and self.words[keep[-1]] in self.edge_end:
                 keep.pop()
         toks = sorted({self.origin[i] for i in keep})
         return " ".join(self.orig[i] for i in toks).strip(" ,.!?;:")
@@ -181,9 +186,11 @@ def _hour(h: int, period: str | None) -> int:
     return h
 
 
-def parse(text: str, ref: datetime | None = None) -> Parsed:
+def parse(text: str, ref: datetime | None = None, lang: str | None = None) -> Parsed:
     """Data/hora de um pedido de alarme ou agendamento (o texto todo, com o comando)."""
     ref = ref or now()
+    if mod := i18n.module(lang or i18n.current()):
+        return mod.parse_time(text, ref)
     t = _Text(text)
     _consume_command(t)
 
@@ -308,14 +315,18 @@ def say_day(dt: datetime, ref: datetime) -> str:
     return text
 
 
-def say_when(dt: datetime, ref: datetime | None = None) -> str:
+def say_when(dt: datetime, ref: datetime | None = None, lang: str | None = None) -> str:
     """ "hoje às dez e trinta", "quarta-feira, dia dezesseis, às dez horas" """
     ref = ref or now()
+    if mod := i18n.module(lang or i18n.current()):
+        return mod.say_when(dt, ref)
     return f"{say_day(dt, ref)} {say_at(dt)}"
 
 
-def say_duration(seconds: float) -> str:
+def say_duration(seconds: float, lang: str | None = None) -> str:
     """ "dez segundos", "uma hora e trinta minutos", "um dia, duas horas e cinco minutos" """
+    if mod := i18n.module(lang or i18n.current()):
+        return mod.say_duration(seconds)
     s = int(round(seconds))
     d, s = divmod(s, 86400)
     h, s = divmod(s, 3600)
@@ -330,22 +341,28 @@ def say_duration(seconds: float) -> str:
     return parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " e " + parts[-1]
 
 
-def say_time(dt: datetime | None = None) -> str:
+def say_time(dt: datetime | None = None, lang: str | None = None) -> str:
     """ "São dez e trinta e cinco." / "É uma hora." / "É meio-dia." """
     dt = dt or now()
+    if mod := i18n.module(lang or i18n.current()):
+        return mod.say_time(dt)
     words, plural = _clock_words(dt.hour, dt.minute)
     return f"{'São' if plural else 'É'} {words}."
 
 
-def say_date(dt: datetime | None = None) -> str:
+def say_date(dt: datetime | None = None, lang: str | None = None) -> str:
     """ "Hoje é domingo, treze de dezembro de dois mil e vinte e seis." """
     dt = dt or now()
+    if mod := i18n.module(lang or i18n.current()):
+        return mod.say_date(dt)
     day = "primeiro" if dt.day == 1 else number_to_words(dt.day)
     return f"Hoje é {WEEKDAYS[dt.weekday()]}, {day} de {MONTHS[dt.month - 1]} de {number_to_words(dt.year)}."
 
 
-def context() -> str:
+def context(lang: str | None = None) -> str:
     """Data e hora atuais para o prompt da LLM."""
     dt = now()
+    if mod := i18n.module(lang or i18n.current()):
+        return mod.context(dt)
     return (f"{WEEKDAYS[dt.weekday()]}, {dt.day} de {MONTHS[dt.month - 1]} de {dt.year}, "
             f"{dt:%H:%M} (fuso {config.TIMEZONE})")

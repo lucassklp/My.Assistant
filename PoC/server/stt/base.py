@@ -7,7 +7,7 @@ SAMPLE_RATE = 16000
 
 
 class StreamingSession(ABC):
-    """Uma utterance: start (implícito na criação) -> feed... -> finalize."""
+    """Uma utterance: start (implícito na criação) -> feed... -> finalize. O idioma é fixo na utterance."""
 
     @abstractmethod
     def feed(self, audio: np.ndarray) -> str | None:
@@ -24,7 +24,8 @@ class StreamingSTT(ABC):
     name: str = "base"
 
     @abstractmethod
-    def start(self) -> StreamingSession: ...
+    def start(self, language: str = "pt") -> StreamingSession:
+        """language: código do i18n ("pt", "en", "es")."""
 
 
 def load_engine(name: str) -> StreamingSTT:
