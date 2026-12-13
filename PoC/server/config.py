@@ -102,3 +102,9 @@ MUSIC_ANNOUNCE_TEXT = os.getenv("MUSIC_ANNOUNCE_TEXT", "Vou tocar {title} para v
 MUSIC_NOT_FOUND_TEXT = os.getenv("MUSIC_NOT_FOUND_TEXT", "Não encontrei essa música no YouTube.")
 MUSIC_ERROR_TEXT = os.getenv("MUSIC_ERROR_TEXT", "Desculpe, não consegui tocar essa música.")
 MUSIC_ASK_TEXT = os.getenv("MUSIC_ASK_TEXT", "Qual música você quer ouvir?")
+
+# Volume de saída do Pi: "Oi Minnie, abaixa o volume para 30" (0-100). Quem aplica é o cliente (amixer).
+VOLUME_STEP = int(os.getenv("VOLUME_STEP", "10"))  # "aumenta o volume" sem número
+VOLUME_DONE_TEXT = os.getenv("VOLUME_DONE_TEXT", "Pronto, volume em {value}.")
+VOLUME_ASK_TEXT = os.getenv("VOLUME_ASK_TEXT", "Para quanto? Diga, por exemplo: volume em cinquenta.")
+VOLUME_ERROR_TEXT = os.getenv("VOLUME_ERROR_TEXT", "Desculpe, não consegui mudar o volume.")

@@ -19,6 +19,7 @@ class Intent(Enum):
     YES = 4
     NO = 5
     STOP = 6
+    VOLUME = 7
 
 
 @dataclass
@@ -43,7 +44,18 @@ def normalize(text: str) -> str:
 _PLAY_VERBS = r"toque|toca|tocar|toc[ae] pra mim|coloque|coloca|colocar|bota|bote|botar|poe|ponha|quero ouvir|reproduza|reproduz|play"
 _PLAY_OBJ = r"(?:\s+(?:a|uma|o|um)?\s*(?:musica|cancao|som))?(?:\s+(?:de|do|da|pra mim|para mim))?"
 
+# "abaixa o volume para 30", "volume em cinquenta", "aumenta um pouco o volume", "volume no máximo".
+# Precisa da palavra "volume"; vem antes de PLAY ("coloca o volume em 50" não é música).
+_VOLUME_DOWN = r"abaixa|abaixar|abaixe|baixa|baixar|baixe|diminui|diminuir|diminua|reduz|reduza|reduzir"
+_VOLUME_UP = r"aumenta|aumentar|aumente|sobe|subir|suba|levanta|levantar|levante"
+_VOLUME_SET = r"muda|mudar|mude|coloca|colocar|coloque|bota|botar|bote|poe|ponha|deixa|deixar|deixe|ajusta|ajustar|ajuste|define|definir|defina"
+_VOLUME_RE = re.compile(
+    rf"^(?:minnie\s+)?(?:por favor\s+)?(?:pode\s+)?(?:({_VOLUME_DOWN})|({_VOLUME_UP})|(?:{_VOLUME_SET}))?"
+    r"(?:\s+(?:um pouco|um pouquinho|mais|o|a))*\s*volume\b(.*)"
+)
+
 dictionary = {
+    Intent.VOLUME: [_VOLUME_RE],
     Intent.PLAY: [re.compile(rf"^(?:minnie\s+)?(?:por favor\s+)?(?:pode\s+)?((?:{_PLAY_VERBS}){_PLAY_OBJ})\b(.*)")],
     # frase curta e inteira: "para" também é preposição; só é usada com música tocando
     Intent.STOP: [re.compile(
@@ -97,5 +109,49 @@ def get_intent(utterance: str) -> IntentData:
                     params = [m.group(2).strip()]
                 elif intent == Intent.PLAY:
                     params = [_original_tail(utterance, m.group(2))]
+                elif intent == Intent.VOLUME:
+                    params = _volume_params(m)
                 return IntentData(intent, utterance, params)
     return IntentData(Intent.UNRECOGNIZED, utterance)
+
+
+_NUMBER_WORDS = {
+    "zero": 0, "um": 1, "uma": 1, "dois": 2, "duas": 2, "tres": 3, "quatro": 4, "cinco": 5, "seis": 6,
+    "sete": 7, "oito": 8, "nove": 9, "dez": 10, "onze": 11, "doze": 12, "treze": 13, "quatorze": 14,
+    "catorze": 14, "quinze": 15, "dezesseis": 16, "dezasseis": 16, "dezessete": 17, "dezoito": 18,
+    "dezenove": 19, "vinte": 20, "trinta": 30, "quarenta": 40, "cinquenta": 50, "sessenta": 60,
+    "setenta": 70, "oitenta": 80, "noventa": 90, "cem": 100, "cento": 100,
+}
+
+
+def parse_number(text: str) -> int | None:
+    """Primeiro número do texto normalizado, em dígitos ("50") ou por extenso ("setenta e cinco")."""
+    words = re.sub(r"\bum (?:pouco|pouquinho)\b", " ", text).split()
+    for i, w in enumerate(words):
+        if w.isdigit():
+            return int(w)
+        if w in _NUMBER_WORDS:
+            total = _NUMBER_WORDS[w]
+            j = i + 1
+            while j + 1 < len(words) and words[j] == "e" and words[j + 1] in _NUMBER_WORDS:
+                total += _NUMBER_WORDS[words[j + 1]]
+                j += 2
+            return total
+    return None
+
+
+def _volume_params(m: re.Match) -> list[str]:
+    """["30"] (valor absoluto), ["+"] / ["-"] (um passo para cima/baixo) ou [] (não deu para saber)."""
+    rest = m.group(3)
+    if re.search(r"\bmaximo\b", rest):
+        return ["100"]
+    if re.search(r"\bminimo\b", rest):
+        return ["0"]
+    n = parse_number(rest)
+    if n is not None:
+        return [str(max(0, min(100, n)))]
+    if m.group(1):
+        return ["-"]
+    if m.group(2):
+        return ["+"]
+    return []

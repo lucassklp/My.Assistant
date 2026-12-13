@@ -9,7 +9,11 @@ src/dialogs/wake_up_word_dialog.py + src/dialogs/search_dialog.py:
 
   "toca xyz": thinking (busca no YouTube) ──▶ speaking ("Vou tocar ...") ──▶ playing ──(fim/stop)──▶ idle
   Em playing o mic fica aberto só para a wake word: ela abaixa a música (duck) e vai para listening;
-  "para" encerra a música, outro comando troca a música pela resposta, silêncio volta para playing.
+  "para" encerra a música, "abaixa o volume para 30" muda o volume e a música continua, outro comando
+  troca a música pela resposta, silêncio volta para playing.
+
+  "abaixa o volume para 30": o servidor manda set_volume, o cliente aplica no mixer do Pi e devolve
+  {"type":"volume"} com o valor final; a Minnie confirma em voz alta (já no volume novo).
 
 Half-duplex: em thinking/speaking o áudio recebido é descartado.
 """
@@ -38,6 +42,7 @@ NOISE_MAX_CHARS = 2  # em conversa, utterances desse tamanho ("é", "ah", "hm") 
 MIC_STATES = ("idle", "listening", "playing")  # estados em que o áudio do mic é processado
 MUSIC_BLOCK_S = 0.1  # tamanho de cada bloco de música enviado ao cliente
 MUSIC_FIRST_PCM_TIMEOUT_S = 30.0
+VOLUME_REPLY_TIMEOUT_S = 3.0
 
 
 class Session:
@@ -58,6 +63,8 @@ class Session:
         self.music_task: asyncio.Task | None = None
         self.music_ducked = False
         self.awaiting_music_query = False  # "toca" sem nome: a próxima fala é a música
+        self.volume: int | None = None  # volume de saída do cliente (0-100), se ele informar
+        self.volume_reply: asyncio.Future | None = None
         self.background: set[asyncio.Task] = set()
         self.send_lock = asyncio.Lock()
         # diagnóstico do áudio recebido (logado a cada AUDIO_STATS_INTERVAL_S)
@@ -116,7 +123,13 @@ class Session:
         if kind == "hello":
             sr = int(msg.get("sample_rate", SAMPLE_RATE))
             self.resampler = soxr.ResampleStream(sr, SAMPLE_RATE, 1, dtype="float32") if sr != SAMPLE_RATE else None
+            self.volume = msg.get("volume")
             log.info("cliente conectado: %s", msg)
+        elif kind == "volume":  # resposta a set_volume
+            if msg.get("ok", True) and msg.get("value") is not None:
+                self.volume = int(msg["value"])
+            if self.volume_reply and not self.volume_reply.done():
+                self.volume_reply.set_result(msg)
         elif kind == "playback_done":
             self.playback_done.set()
         elif kind == "stop_music":  # Enter / botão no cliente
@@ -237,8 +250,12 @@ class Session:
 
     async def _command(self, text: str):
         if self.music_active:
+            intent = get_intent(text)
+            if intent.matches(Intent.VOLUME):
+                await self._volume_during_music(intent)
+                return
             await self._stop_music()
-            if get_intent(text).matches(Intent.STOP):
+            if intent.matches(Intent.STOP):
                 log.info("música parada por voz: %r", text)
                 self._end_conversation("música parada")
                 await self.set_state("idle")
@@ -283,11 +300,13 @@ class Session:
             await self.set_state("thinking")
             intent = get_intent(text)
             log.info("comando: %r (intent %s)", text, intent.intent.name)
-            if self.awaiting_music_query and not intent.matches(Intent.PLAY):
+            if self.awaiting_music_query and intent.intent not in (Intent.PLAY, Intent.VOLUME):
                 self.awaiting_music_query = False
                 next_state = await self._play(text, text, t0)  # resposta a "Qual música você quer ouvir?"
             elif intent.matches(Intent.PLAY):
                 next_state = await self._play(text, intent.parameters[0] if intent.parameters else "", t0)
+            elif intent.matches(Intent.VOLUME):
+                next_state = await self._change_volume(text, intent.parameters[0] if intent.parameters else "", flags, t0)
             else:
                 # SEARCH e UNRECOGNIZED vão para o LLM com o texto original (com acentos)
                 next_state = await self._answer_llm(text, flags, t0)
@@ -306,7 +325,7 @@ class Session:
                     self._end_conversation("música")
                     await self.set_state("playing")
                 else:
-                    self._end_conversation("despedida" if flags.get("end") else "erro")
+                    self._end_conversation("despedida" if flags.get("end") else flags.get("end_reason", "erro"))
                     await self.set_state("idle")
 
     async def _tts_to_client(self, text: str, t0: float, first_audio: bool) -> bool:
@@ -373,6 +392,51 @@ class Session:
         self.history.append({"role": "assistant", "content": " ".join(answer)})
         await self._finish_reply(first_audio)
         return "listening" if self.in_conversation and not flags.get("end") else "idle"
+
+    # --- volume -------------------------------------------------------------------
+    def _volume_message(self, param: str) -> dict:
+        """param: "30" (valor absoluto), "+" ou "-" (um passo de VOLUME_STEP)."""
+        if param in ("+", "-"):
+            return {"type": "set_volume", "delta": config.VOLUME_STEP if param == "+" else -config.VOLUME_STEP}
+        return {"type": "set_volume", "value": int(param)}
+
+    async def _change_volume(self, text: str, param: str, flags: dict, t0: float) -> str:
+        self.history.append({"role": "user", "content": text})
+        if not param:
+            await self._say(config.VOLUME_ASK_TEXT, t0)
+            return "listening" if self.in_conversation else "idle"
+        self.volume_reply = asyncio.get_running_loop().create_future()
+        try:
+            await self.send_json(self._volume_message(param))
+            reply = await asyncio.wait_for(self.volume_reply, timeout=VOLUME_REPLY_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            reply = {"ok": False, "error": "o cliente não respondeu (versão antiga?)"}
+        finally:
+            self.volume_reply = None
+        if not reply.get("ok", True) or reply.get("value") is None:
+            log.error("falha ao mudar o volume (%s): %s", param, reply.get("error"))
+            await self._say(config.VOLUME_ERROR_TEXT, t0)
+            return "idle"
+        log.info("volume: %s -> %s%% (%s)", param, reply["value"], reply.get("backend", "?"))
+        await self._say(config.VOLUME_DONE_TEXT.format(value=reply["value"]), t0)
+        flags["end_reason"] = "volume ajustado"
+        return "idle"  # comando resolvido: não fica esperando outra fala
+
+    async def _volume_during_music(self, intent):
+        """Com música tocando não há fala (ela se misturaria à música): só aplica e volta a tocar."""
+        param = intent.parameters[0] if intent.parameters else ""
+        if param:
+            log.info("volume com música tocando: %s", param)
+            # sem esperar a resposta do cliente: estamos dentro do loop que a receberia
+            await self.send_json(self._volume_message(param))
+        else:
+            log.info("pedido de volume sem valor com música tocando: ignorado (%r)", intent.utterance)
+        self.endpointer.reset()
+        self._end_conversation("volume ajustado")
+        if self.music_ducked:
+            self.music_ducked = False
+            await self.send_json({"type": "duck", "value": 1.0})
+        await self.set_state("playing")
 
     # --- música -------------------------------------------------------------------
     async def _play(self, text: str, query: str, t0: float) -> str:

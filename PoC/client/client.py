@@ -6,14 +6,22 @@ no servidor do PC. Half-duplex: o microfone só é enviado nos estados idle/list
 
 Enter no terminal ou o botão do ReSpeaker (GPIO17) param a música.
 
+Volume ("Oi Minnie, abaixa o volume para 30"): aplicado no mixer ALSA com amixer (--mixer-card /
+--mixer-control; por padrão o 1º controle conhecido: Master, PCM, Speaker...). Sem amixer (PC sem ALSA)
+ou com --mixer-control soft, vira um ganho por software no áudio tocado.
+
     python client.py --server ws://192.168.1.229:8765/ws
     python client.py --list-devices
+    python client.py --volume 40          # só ajusta o volume e sai (testar o mixer)
 """
 import argparse
 import asyncio
 import json
 import os
 import queue
+import re
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -25,12 +33,14 @@ import websockets
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RESPEAKER_BUTTON_GPIO = 17  # botão do ReSpeaker 2-Mic Pi HAT
+MIXER_CONTROLS = ("Master", "PCM", "Speaker", "Playback", "Headphone", "Digital")  # ordem de preferência
 
 
 class Player:
     """
     Thread de reprodução: toca PCM int16 mono de uma fila, reabrindo o stream se a taxa mudar.
     music_gain é aplicado só aos blocos de música (o servidor abaixa a música enquanto ouve um comando).
+    gain (volume por software, quando não há mixer) é aplicado a tudo.
     """
 
     def __init__(self, device):
@@ -39,6 +49,7 @@ class Player:
         self.stream: sd.RawOutputStream | None = None
         self.stream_sr = None  # taxa com que o stream foi aberto
         self.music_gain = 1.0
+        self.gain = 1.0
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
@@ -79,13 +90,71 @@ class Player:
             if self.stream is None or getattr(self, "src_sr", None) != sr:
                 self._open(sr)
             data = a
-            if kind == "music" and self.music_gain != 1.0:
-                data = (np.frombuffer(a, dtype=np.int16) * self.music_gain).astype(np.int16).tobytes()
+            gain = self.gain * (self.music_gain if kind == "music" else 1.0)
+            if gain != 1.0:
+                data = np.clip(np.frombuffer(a, dtype=np.int16) * gain, -32768, 32767).astype(np.int16).tobytes()
             if self.stream_sr != sr:
                 x = np.frombuffer(data, dtype=np.int16).astype(np.float32)
                 n = int(len(x) * self.stream_sr / sr)
                 data = np.interp(np.linspace(0, len(x) - 1, n), np.arange(len(x)), x).astype(np.int16).tobytes()
             self.stream.write(data)
+
+
+class Volume:
+    """
+    Volume de saída (0-100). No Pi: mixer ALSA via amixer, com -M (escala perceptiva, como o alsamixer;
+    sem ela 50% de um controle em dB é quase mudo). Sem mixer: ganho por software no Player.
+    """
+
+    def __init__(self, player: Player, card, control):
+        self.player = player
+        self.card = card
+        self.soft_value = 100
+        if control and control.lower() == "soft":
+            self.control = None
+        elif control:
+            self.control = control
+        else:
+            self.control = self._detect()
+
+    @property
+    def backend(self) -> str:
+        card = f" -c {self.card}" if self.card is not None else ""
+        return f"amixer{card} '{self.control}'" if self.control else "software"
+
+    def _amixer(self, *args) -> str:
+        cmd = ["amixer"] + (["-c", str(self.card)] if self.card is not None else []) + ["-M", *args]
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=True).stdout
+
+    def _detect(self):
+        if not shutil.which("amixer"):
+            return None
+        try:
+            names = re.findall(r"Simple mixer control '([^']+)'", self._amixer("scontrols"))
+        except (subprocess.SubprocessError, OSError):
+            return None
+        return next((c for c in MIXER_CONTROLS if c in names), None)
+
+    def get(self) -> int:
+        if not self.control:
+            return self.soft_value
+        m = re.search(r"\[(\d+)%\]", self._amixer("sget", self.control))
+        if not m:
+            raise RuntimeError(f"amixer não informou o volume de '{self.control}'")
+        return int(m.group(1))
+
+    def set(self, value: int) -> int:
+        value = max(0, min(100, int(value)))
+        if self.control:
+            self._amixer("sset", self.control, f"{value}%")
+        else:
+            self.soft_value = value
+            self.player.gain = (value / 100) ** 2  # curva perceptiva aproximada
+        return value
+
+    def change(self, value=None, delta=None) -> int:
+        """Valor absoluto ou relativo ao atual; devolve o volume aplicado."""
+        return self.set(value if value is not None else self.get() + int(delta or 0))
 
 
 def load_wav(path: str) -> tuple[bytes, int]:
@@ -110,6 +179,8 @@ class Client:
     def __init__(self, args):
         self.args = args
         self.player = Player(args.output_device)
+        self.volume = Volume(self.player, args.mixer_card, args.mixer_control)
+        print(f"Volume: {self.volume.backend}")
         self.confirm = load_wav(os.path.join(HERE, "confirm.wav"))
         in_info = sd.query_devices(args.input_device, "input")
         self.samplerate = args.samplerate or int(in_info["default_samplerate"])
@@ -220,6 +291,8 @@ class Client:
                 self.player.flush()
                 self.player.music_gain = 1.0
                 self.audio_music = False
+            elif kind == "set_volume":
+                asyncio.ensure_future(self._set_volume(ws, m))
             elif kind == "response_end":
                 if self.drop_audio:
                     continue  # música parada aqui: o servidor não espera playback_done
@@ -227,6 +300,23 @@ class Client:
                 self.player.mark(
                     lambda: asyncio.run_coroutine_threadsafe(ws.send(json.dumps({"type": "playback_done"})), loop)
                 )
+
+    async def _set_volume(self, ws, m: dict):
+        reply = {"type": "volume", "backend": self.volume.backend}
+        try:
+            value = await asyncio.to_thread(self.volume.change, m.get("value"), m.get("delta"))
+            reply.update(ok=True, value=value)
+            print(f"\n[volume] {value}%", flush=True)
+        except Exception as exc:  # noqa: BLE001 (amixer ausente/falhou, controle errado...)
+            reply.update(ok=False, error=str(exc))
+            print(f"\n[volume] falhou: {exc}", file=sys.stderr, flush=True)
+        await ws.send(json.dumps(reply))
+
+    def _current_volume(self):
+        try:
+            return self.volume.get()
+        except Exception:  # noqa: BLE001
+            return None
 
     def _bind_loop(self):
         self.loop = asyncio.get_running_loop()
@@ -268,7 +358,10 @@ class Client:
                         backoff = 1
                         self.ws = ws
                         print("Conectado. Diga a wake word!")
-                        await ws.send(json.dumps({"type": "hello", "sample_rate": self.samplerate, "channels": 1}))
+                        await ws.send(json.dumps({
+                            "type": "hello", "sample_rate": self.samplerate, "channels": 1,
+                            "volume": self._current_volume(),
+                        }))
                         sender = asyncio.create_task(self._send_mic(ws))
                         try:
                             await self._receive(ws)
@@ -305,6 +398,11 @@ def main():
         help=f"GPIO do botão que para a música (padrão: {RESPEAKER_BUTTON_GPIO}, o do ReSpeaker, se o gpiozero "
              "estiver instalado; -1 desliga). Env: ASSISTANT_BUTTON_GPIO",
     )
+    parser.add_argument("--mixer-card", default=os.getenv("ASSISTANT_MIXER_CARD"),
+                        help="Placa ALSA do volume (amixer -c; índice ou nome, ex.: seeed2micvoicec). Padrão: default")
+    parser.add_argument("--mixer-control", default=os.getenv("ASSISTANT_MIXER_CONTROL"),
+                        help=f"Controle do volume (padrão: o 1º de {', '.join(MIXER_CONTROLS)}; 'soft' = por software)")
+    parser.add_argument("--volume", type=int, default=None, help="Só ajusta o volume (0-100) e sai")
     parser.add_argument("--list-devices", action="store_true")
     parser.add_argument("--meter", action="store_true", help="Só mostra o nível do microfone (diagnóstico)")
     args = parser.parse_args()
@@ -315,6 +413,10 @@ def main():
         args.button_gpio = RESPEAKER_BUTTON_GPIO
     if args.list_devices:
         print(sd.query_devices())
+        return
+    if args.volume is not None:
+        vol = Volume(Player(args.output_device), args.mixer_card, args.mixer_control)
+        print(f"Volume ({vol.backend}): {vol.set(args.volume)}%")
         return
     try:
         client = Client(args)

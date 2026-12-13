@@ -12,6 +12,8 @@ Teste ponta a ponta sem microfone: simula o Pi enviando áudio em tempo real pel
     uv run python scripts/test_e2e.py --say "Oi Minnie, toca Garota de Ipanema" --stop-music-after 15
     # música parada por voz: o 2º turno é falado com a música tocando
     uv run python scripts/test_e2e.py --say "Oi Minnie, toca Garota de Ipanema" --say "Oi Minnie, para a música"
+    # volume (o script faz o papel do Pi e responde ao set_volume; começa em 50)
+    uv run python scripts/test_e2e.py --say "Oi Minnie, abaixa o volume para 30"
 
 Salva cada resposta em out_e2e_<n>.wav (música em out_e2e_<n>_music.wav) e imprime a linha do tempo.
 """
@@ -81,8 +83,8 @@ async def main():
         return f"[{time.perf_counter() - t0:6.2f}s]"
 
     async with websockets.connect(args.server, max_size=None) as ws:
-        await ws.send(json.dumps({"type": "hello", "sample_rate": SR, "channels": 1}))
-        st = {"open": True, "speech_end": 0.0}
+        await ws.send(json.dumps({"type": "hello", "sample_rate": SR, "channels": 1, "volume": 50}))
+        st = {"open": True, "speech_end": 0.0, "volume": 50}
         pending: asyncio.Queue[tuple[bytes, int]] = asyncio.Queue()  # (pcm do turno, byte onde a fala acaba)
 
         async def sender():
@@ -173,6 +175,11 @@ async def main():
                             print(f"        anúncio salvo em {base}_{turn}{ext}")
                         received, first_audio = [], True
                         asyncio.create_task(during_music(turn))
+                    elif m["value"] == "playing" and st["music_turn_pending"]:  # ex.: volume com música
+                        st["music_turn_pending"] = False
+                        turn += 1
+                        print(f"{ts()} fim do turno {turn}/{len(turns)} (música continua)")
+                        asyncio.create_task(during_music(turn))
                     if m["value"] == "idle" and st["music_turn_pending"]:
                         st["music_turn_pending"] = False
                         turn += 1
@@ -195,6 +202,11 @@ async def main():
                         in_music = False
                 elif m["type"] in ("transcript", "play_sound"):
                     print(f"{ts()} {m}")
+                elif m["type"] == "set_volume":  # simula o mixer do Pi
+                    v = m["value"] if "value" in m else st["volume"] + m.get("delta", 0)
+                    st["volume"] = max(0, min(100, v))
+                    print(f"{ts()} {m} -> volume {st['volume']}%")
+                    await ws.send(json.dumps({"type": "volume", "ok": True, "value": st["volume"], "backend": "test"}))
                 elif m["type"] == "response_end" and in_music:  # música terminou sozinha
                     print(f"{ts()} música terminou")
                     save_music()

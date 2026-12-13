@@ -131,6 +131,15 @@ Cada conversa nova começa sem histórico. Para o cliente, o modo conversa é s�
 - Durante a música o mic fica aberto, mas só a wake word é procurada. O ReSpeaker não tem cancelamento de eco, então com a música muito alta perto do mic a wake word pode falhar: nesse caso, use o botão.
 - Requisitos no PC: `ffmpeg` e `node` (o YouTube exige um runtime JS no yt-dlp, `MUSIC_JS_RUNTIME`). O `yt-dlp` vem pelo `uv sync`. Se o YouTube mudar e a música parar de funcionar, rode `uv lock --upgrade-package yt-dlp && uv sync`.
 
+### Volume
+
+"Oi Minnie, **abaixa o volume para 30**" (0 a 100). Também valem "aumenta o volume para setenta e cinco", "volume em 50", "coloca o volume no máximo" (100) / "no mínimo" (0). Sem número, "aumenta o volume" / "abaixa o volume" sobem ou descem `VOLUME_STEP` (10). O número pode vir em dígitos ou por extenso. "Para 30" é sempre o valor final, não "30 a menos".
+
+- Quem muda o volume é o **cliente**, no mixer ALSA do Pi (`amixer -M sset <controle> N%`, escala perceptiva como a do `alsamixer`). Depois a Minnie confirma em voz alta, já no volume novo: "Pronto, volume em 30."
+- O controle é detectado sozinho (o 1º que existir entre `Master`, `PCM`, `Speaker`, `Playback`, `Headphone`, `Digital`). O cliente mostra o escolhido ao iniciar (`Volume: amixer 'Master'`). Para escolher outro: `--mixer-card` / `--mixer-control` (ou `ASSISTANT_MIXER_CARD` / `ASSISTANT_MIXER_CONTROL`). Ex.: no ReSpeaker sem PipeWire, `--mixer-card seeed2micvoicec --mixer-control Speaker`. Para testar sem o servidor: `python client.py --volume 40`.
+- Sem `amixer` (ou com `--mixer-control soft`), o volume vira um ganho por software no áudio tocado.
+- **Com música tocando:** "Oi Minnie, abaixa o volume para 20" muda o volume e a música continua (sem resposta falada, que se misturaria à música).
+
 ## Testes sem microfone
 
 ```bash
@@ -142,22 +151,25 @@ uv run python scripts/test_e2e.py --say "Oi Minnie, qual é a capital da França
 uv run python scripts/test_music.py "garota de ipanema"                            # busca + 20s em out_music.wav
 uv run python scripts/test_e2e.py --say "Oi Minnie, toca Garota de Ipanema" --stop-music-after 15
 uv run python scripts/test_e2e.py --say "Oi Minnie, toca Garota de Ipanema" --say "Oi Minnie, para a música"
+uv run python scripts/test_e2e.py --say "Oi Minnie, abaixa o volume para 30"                 # volume (Pi simulado)
 ```
 
 ## Protocolo WebSocket (`/ws`)
 
 | Direção | Mensagem |
 |---|---|
-| cliente → servidor | `{"type":"hello","sample_rate":44100,"channels":1}` (o servidor reamostra para 16kHz) |
+| cliente → servidor | `{"type":"hello","sample_rate":44100,"channels":1,"volume":70}` (o servidor reamostra para 16kHz) |
 | cliente → servidor | binário: PCM int16 mono do microfone (só em `idle`/`listening`/`playing`) |
 | cliente → servidor | `{"type":"playback_done"}` quando termina de tocar a resposta |
 | cliente → servidor | `{"type":"stop_music"}` (Enter / botão) |
+| cliente → servidor | `{"type":"volume","ok":true,"value":30,"backend":"amixer 'Master'"}` (resposta ao `set_volume`; com erro: `"ok":false,"error":...`) |
 | servidor → cliente | `{"type":"state","value":"idle｜listening｜thinking｜speaking｜playing"}` |
 | servidor → cliente | `{"type":"partial","text":...}` / `{"type":"transcript","text":...}` |
 | servidor → cliente | `{"type":"play_sound","name":"confirm"}` |
 | servidor → cliente | `{"type":"audio_start","sample_rate":24000}`, binários PCM int16, `{"type":"audio_end"}` (uma frase) |
 | servidor → cliente | música: `{"type":"audio_start","sample_rate":48000,"kind":"music"}` + binários (em tempo real, ~1s adiantado) |
 | servidor → cliente | `{"type":"duck","value":0.2}` / `1.0` (volume da música) e `{"type":"stop_audio"}` (descarta o que falta tocar) |
+| servidor → cliente | `{"type":"set_volume","value":30}` ou `{"type":"set_volume","delta":-10}` (volume de saída do Pi, 0-100) |
 | servidor → cliente | `{"type":"response_end"}` |
 
 Half-duplex: enquanto a assistente pensa ou fala, o microfone não é enviado. Isso evita que ela ouça a própria voz, já que o ReSpeaker 2-mic não tem cancelamento de eco.
