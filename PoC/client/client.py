@@ -7,7 +7,8 @@ no servidor do PC. Half-duplex: o microfone só é enviado nos estados idle/list
 Enter no terminal ou o botão do ReSpeaker (GPIO17) param a música.
 
 Volume ("Oi Minnie, abaixa o volume para 30"): aplicado com amixer no mixer ALSA da placa do
---output-device (o "(hw:N,M)" do nome), no 1º controle conhecido: Master, PCM, Playback, Speaker...
+--output-device (o "(hw:N,M)" do nome; com a saída "default", a placa do ReSpeaker, se houver),
+no 1º controle conhecido: Master, PCM, Playback, Speaker...
 --mixer-card / --mixer-control escolhem outro. Sem amixer (PC sem ALSA) ou com --mixer-control soft,
 vira um ganho por software no áudio tocado.
 
@@ -115,7 +116,9 @@ class Volume:
         self.output_name = self._output_name(player.device)
         # sem --mixer-card: a placa de onde o áudio realmente sai, não a placa padrão do ALSA
         # (no Pi a padrão costuma ser o fone do Pi ou o PipeWire, e o ReSpeaker não mudaria)
-        self.card = card if card is not None else self._card_of(self.output_name)
+        if card is None:
+            card = self._card_of(self.output_name) or self._respeaker_card()
+        self.card = card
         self.soft_value = 100
         if control and control.lower() == "soft":
             self.control = None
@@ -140,6 +143,22 @@ class Volume:
     def _card_of(name: str):
         m = re.search(r"\(hw:(\d+),\d+\)", name)
         return m.group(1) if m else None
+
+    @staticmethod
+    def _respeaker_card():
+        """
+        Saída virtual ("default", dmix...): o asound.conf do ReSpeaker manda o som padrão para ele, mas
+        não o mixer padrão (que fica na placa 0, o fone do Pi). Procura a placa do ReSpeaker.
+        """
+        try:
+            with open("/proc/asound/cards") as f:
+                cards = f.read()
+        except OSError:
+            return None
+        for num, card_id, desc in re.findall(r"^\s*(\d+)\s+\[(\S+)\s*\]:\s*(.*)$", cards, re.M):
+            if re.search(r"seeed|wm8960|respeaker", f"{card_id} {desc}", re.I):
+                return num
+        return None
 
     def info(self) -> str:
         lines = [f"Saída de áudio: {self.output_name or '?'}", f"Volume: {self.backend}"]
