@@ -29,6 +29,7 @@ Latência medida no PC (`scripts/test_e2e.py`), do fim da fala ao primeiro áudi
 PoC/
   client/                 # vai para o Pi
     client.py             # mic -> WebSocket -> alto-falante (half-duplex)
+    run.sh  .env.example  # sobe o cliente com a configuração do .env
     confirm.wav
     requirements.txt
   server/                 # roda no PC
@@ -105,10 +106,13 @@ ssh pi@<ip-do-pi>
 cd ~/assistant-client
 sudo apt install -y libportaudio2
 sudo apt install -y python3-lgpio python3-rpi.gpio   # backend do botão (GPIO17) do ReSpeaker
-python3 -m venv --system-site-packages .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python client.py --list-devices                 # descobrir o índice do ReSpeaker
-.venv/bin/python client.py --server ws://192.168.1.229:8765/ws --input-device <idx> --output-device <idx>
+python3 -m pip install -r requirements.txt   # no python3 do sistema
+cp .env.example .env                          # servidor, dispositivos, volume, botão (tudo opcional)
+./run.sh --list-devices                       # descobrir o índice do ReSpeaker
+./run.sh                                      # sobe o cliente com o .env
 ```
+
+O `run.sh` lê o `.env` e repassa os argumentos extras ao `client.py` (`./run.sh --meter`, `./run.sh --volume 40`, `./run.sh --input-device 1`). Sem o script: `python3 client.py --server ws://192.168.1.229:8765/ws`.
 
 Também dá para testar o cliente no próprio PC: `python client.py --server ws://localhost:8765/ws`.
 
