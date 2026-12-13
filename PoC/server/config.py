@@ -105,6 +105,14 @@ MUSIC_ASK_TEXT = os.getenv("MUSIC_ASK_TEXT", "Qual música você quer ouvir?")
 
 # Volume de saída do Pi: "Oi Minnie, abaixa o volume para 30" (0-100). Quem aplica é o cliente (amixer).
 VOLUME_STEP = int(os.getenv("VOLUME_STEP", "10"))  # "aumenta o volume" sem número
+VOLUME_MIN_LEVEL = int(os.getenv("VOLUME_MIN_LEVEL", "10"))  # "volume no mínimo" (o mudo é "fica muda")
+VOLUME_UNMUTE_DEFAULT = int(os.getenv("VOLUME_UNMUTE_DEFAULT", "50"))  # "volta o som" sem volume anterior
+# {value} é o número por extenso ("trinta"): o TTS lê mal os dígitos
 VOLUME_DONE_TEXT = os.getenv("VOLUME_DONE_TEXT", "Pronto, volume em {value}.")
+VOLUME_MAX_TEXT = os.getenv("VOLUME_MAX_TEXT", "Pronto, volume no máximo.")
+VOLUME_QUERY_TEXT = os.getenv("VOLUME_QUERY_TEXT", "O volume está em {value}.")
+VOLUME_MUTE_TEXT = os.getenv(  # falado antes de zerar o volume
+    "VOLUME_MUTE_TEXT", "Tudo bem, vou ficar quietinha. Para voltar, diga: Oi Minnie, volta o som."
+)
 VOLUME_ASK_TEXT = os.getenv("VOLUME_ASK_TEXT", "Para quanto? Diga, por exemplo: volume em cinquenta.")
 VOLUME_ERROR_TEXT = os.getenv("VOLUME_ERROR_TEXT", "Desculpe, não consegui mudar o volume.")

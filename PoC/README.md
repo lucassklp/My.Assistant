@@ -133,12 +133,28 @@ Cada conversa nova começa sem histórico. Para o cliente, o modo conversa é s�
 
 ### Volume
 
-"Oi Minnie, **abaixa o volume para 30**" (0 a 100). Também valem "aumenta o volume para setenta e cinco", "volume em 50", "coloca o volume no máximo" (100) / "no mínimo" (0). Sem número, "aumenta o volume" / "abaixa o volume" sobem ou descem `VOLUME_STEP` (10). O número pode vir em dígitos ou por extenso. "Para 30" é sempre o valor final, não "30 a menos".
+"Oi Minnie, **abaixa o volume para 30**" (0 a 100). O número pode vir em dígitos ou por extenso ("setenta e cinco"), com ou sem "por cento". "Para 30" é sempre o valor final, não "30 a menos". Ela confirma falando o número por extenso ("Pronto, volume em trinta."), porque o TTS lê mal os dígitos.
 
+| Pedido | Exemplos | Resultado |
+|---|---|---|
+| Valor | "abaixa/abaixe/abaixar o volume para 30", "diminua o volume pra 20%", "aumente o volume para setenta e cinco", "coloca o volume em 50", "volume 40", "abaixa para trinta" | o valor dito |
+| Abaixar um passo | "abaixa o volume", "abaixe/diminua/diminui/reduz o volume", "diminui um pouco o volume", "abaixa o som", "abaixa a música", "abaixa um pouco", "fala mais baixo", "o volume tá muito alto" | −`VOLUME_STEP` (10) |
+| Aumentar um passo | "aumenta o volume", "aumente/sobe/suba/levanta o volume", "suba um pouquinho o volume", "aumenta o som", "aumenta", "fala mais alto", "mais alto", "o volume tá muito baixo" | +`VOLUME_STEP` (10) |
+| Máximo | "volume máximo", "volume no máximo", "coloca o volume no máximo", "som no máximo", "aumenta tudo", "aumenta ao máximo", "volume no talo" | 100 |
+| Mínimo | "volume mínimo", "volume no mínimo" | `VOLUME_MIN_LEVEL` (10, ainda audível) |
+| Mudo | "fique muda", "fica muda", "fica em silêncio", "silencia", "muta", "modo silencioso", "coloca no mudo", "tira o som", "zera o volume", "volume zero" | 0 (ela avisa antes de ficar muda) |
+| Voltar do mudo | "volta o som", "tira do mudo", "desmuta", "volta a falar", "liga o som" | o último volume antes do mudo (ou `VOLUME_UNMUTE_DEFAULT`, 50) |
+| Perguntar | "qual é o volume?", "em quanto está o volume?" | "O volume está em trinta." |
+| Sem valor | "muda o volume", "volume" | ela pergunta para quanto |
+
+- Os verbos valem no imperativo, no infinitivo e na 3ª pessoa: abaixa/abaixe/abaixar, baixa/baixe/baixar, diminui/diminua/diminuir, reduz/reduza/reduzir, aumenta/aumente/aumentar, sobe/suba/subir, levanta/levante/levantar, eleva/eleve/elevar. Para definir um valor: coloca, bota, põe, deixa, muda, ajusta, define, regula, altera, configura, troca, "quero o volume em 30".
+- Pode começar com "você pode", "pode", "por favor", "consegue", "dá pra", "quero que" e terminar com "por favor".
+- "Som", "música" e "áudio" só contam como volume com abaixar/aumentar ou com um valor. "Bota o som do Djavan" continua sendo música, e "fica quieta" vai para a LLM.
+- Com o volume em 0, a Minnie continua ouvindo: "Oi Minnie, volta o som" (o *confirm* não toca, porque está mudo).
 - Quem muda o volume é o **cliente**, no mixer ALSA do Pi (`amixer -M sset <controle> N%`, escala perceptiva como a do `alsamixer`). Depois a Minnie confirma em voz alta, já no volume novo: "Pronto, volume em 30."
 - O controle é detectado sozinho (o 1º que existir entre `Master`, `PCM`, `Speaker`, `Playback`, `Headphone`, `Digital`). O cliente mostra o escolhido ao iniciar (`Volume: amixer 'Master'`). Para escolher outro: `--mixer-card` / `--mixer-control` (ou `ASSISTANT_MIXER_CARD` / `ASSISTANT_MIXER_CONTROL`). Ex.: no ReSpeaker sem PipeWire, `--mixer-card seeed2micvoicec --mixer-control Speaker`. Para testar sem o servidor: `python client.py --volume 40`.
 - Sem `amixer` (ou com `--mixer-control soft`), o volume vira um ganho por software no áudio tocado.
-- **Com música tocando:** "Oi Minnie, abaixa o volume para 20" muda o volume e a música continua (sem resposta falada, que se misturaria à música).
+- **Com música tocando:** "Oi Minnie, abaixa o volume para 20" (ou "abaixa a música", "fica muda"...) muda o volume e a música continua, sem resposta falada, que se misturaria à música. "Qual é o volume?" é ignorado nesse caso.
 
 ## Testes sem microfone
 

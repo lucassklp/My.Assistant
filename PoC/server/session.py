@@ -13,7 +13,8 @@ src/dialogs/wake_up_word_dialog.py + src/dialogs/search_dialog.py:
   troca a música pela resposta, silêncio volta para playing.
 
   "abaixa o volume para 30": o servidor manda set_volume, o cliente aplica no mixer do Pi e devolve
-  {"type":"volume"} com o valor final; a Minnie confirma em voz alta (já no volume novo).
+  {"type":"volume"} com o valor final; a Minnie confirma em voz alta (já no volume novo, com o número
+  por extenso). "Fica muda" fala antes de zerar; "volta o som" restaura o último volume antes do mudo.
 
 Half-duplex: em thinking/speaking o áudio recebido é descartado.
 """
@@ -31,7 +32,7 @@ import config
 import llm
 import music
 import tts_client
-from intents import Intent, find_wake_word, get_intent, normalize
+from intents import Intent, find_wake_word, get_intent, normalize, number_to_words
 from stt.base import SAMPLE_RATE, StreamingSession, StreamingSTT
 from vad import Endpointer
 
@@ -65,6 +66,7 @@ class Session:
         self.awaiting_music_query = False  # "toca" sem nome: a próxima fala é a música
         self.volume: int | None = None  # volume de saída do cliente (0-100), se ele informar
         self.volume_reply: asyncio.Future | None = None
+        self.unmute_volume = config.VOLUME_UNMUTE_DEFAULT  # último volume > 0, para "volta o som"
         self.background: set[asyncio.Task] = set()
         self.send_lock = asyncio.Lock()
         # diagnóstico do áudio recebido (logado a cada AUDIO_STATS_INTERVAL_S)
@@ -123,11 +125,11 @@ class Session:
         if kind == "hello":
             sr = int(msg.get("sample_rate", SAMPLE_RATE))
             self.resampler = soxr.ResampleStream(sr, SAMPLE_RATE, 1, dtype="float32") if sr != SAMPLE_RATE else None
-            self.volume = msg.get("volume")
+            self._track_volume(msg.get("volume"))
             log.info("cliente conectado: %s", msg)
         elif kind == "volume":  # resposta a set_volume
-            if msg.get("ok", True) and msg.get("value") is not None:
-                self.volume = int(msg["value"])
+            if msg.get("ok", True):
+                self._track_volume(msg.get("value"))
             if self.volume_reply and not self.volume_reply.done():
                 self.volume_reply.set_result(msg)
         elif kind == "playback_done":
@@ -394,17 +396,25 @@ class Session:
         return "listening" if self.in_conversation and not flags.get("end") else "idle"
 
     # --- volume -------------------------------------------------------------------
+    def _track_volume(self, value):
+        if value is None:
+            return
+        self.volume = int(value)
+        if self.volume > 0:
+            self.unmute_volume = self.volume
+
     def _volume_message(self, param: str) -> dict:
-        """param: "30" (valor absoluto), "+" ou "-" (um passo de VOLUME_STEP)."""
+        """param da intent VOLUME: "30", "+", "-", "unmute" ou "?" (ver intents.parse_volume)."""
         if param in ("+", "-"):
             return {"type": "set_volume", "delta": config.VOLUME_STEP if param == "+" else -config.VOLUME_STEP}
+        if param == "?":
+            return {"type": "set_volume", "delta": 0}  # não muda nada; o cliente responde o valor atual
+        if param == "unmute":
+            return {"type": "set_volume", "value": self.unmute_volume}
         return {"type": "set_volume", "value": int(param)}
 
-    async def _change_volume(self, text: str, param: str, flags: dict, t0: float) -> str:
-        self.history.append({"role": "user", "content": text})
-        if not param:
-            await self._say(config.VOLUME_ASK_TEXT, t0)
-            return "listening" if self.in_conversation else "idle"
+    async def _request_volume(self, param: str) -> int | None:
+        """Manda set_volume e espera o cliente responder; devolve o volume final ou None."""
         self.volume_reply = asyncio.get_running_loop().create_future()
         try:
             await self.send_json(self._volume_message(param))
@@ -414,18 +424,39 @@ class Session:
         finally:
             self.volume_reply = None
         if not reply.get("ok", True) or reply.get("value") is None:
-            log.error("falha ao mudar o volume (%s): %s", param, reply.get("error"))
+            log.error("falha no volume (%s): %s", param, reply.get("error"))
+            return None
+        log.info("volume: %s -> %s%% (%s)", param, reply["value"], reply.get("backend", "?"))
+        return int(reply["value"])
+
+    async def _change_volume(self, text: str, param: str, flags: dict, t0: float) -> str:
+        self.history.append({"role": "user", "content": text})
+        if not param:
+            await self._say(config.VOLUME_ASK_TEXT, t0)
+            return "listening" if self.in_conversation else "idle"
+        if param == "0":
+            await self._say(config.VOLUME_MUTE_TEXT, t0)  # antes de zerar, senão ninguém ouve
+        value = await self._request_volume(param)
+        if value is None:
             await self._say(config.VOLUME_ERROR_TEXT, t0)
             return "idle"
-        log.info("volume: %s -> %s%% (%s)", param, reply["value"], reply.get("backend", "?"))
-        await self._say(config.VOLUME_DONE_TEXT.format(value=reply["value"]), t0)
+        if param == "?":
+            reply = config.VOLUME_QUERY_TEXT
+        elif param == "0":
+            reply = ""
+        elif value >= 100:
+            reply = config.VOLUME_MAX_TEXT
+        else:
+            reply = config.VOLUME_DONE_TEXT
+        if reply:
+            await self._say(reply.format(value=number_to_words(value)), t0)  # o TTS lê mal os dígitos
         flags["end_reason"] = "volume ajustado"
         return "idle"  # comando resolvido: não fica esperando outra fala
 
     async def _volume_during_music(self, intent):
         """Com música tocando não há fala (ela se misturaria à música): só aplica e volta a tocar."""
         param = intent.parameters[0] if intent.parameters else ""
-        if param:
+        if param and param != "?":
             log.info("volume com música tocando: %s", param)
             # sem esperar a resposta do cliente: estamos dentro do loop que a receberia
             await self.send_json(self._volume_message(param))
