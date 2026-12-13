@@ -6,12 +6,14 @@ no servidor do PC. Half-duplex: o microfone só é enviado nos estados idle/list
 
 Enter no terminal ou o botão do ReSpeaker (GPIO17) param a música.
 
-Volume ("Oi Minnie, abaixa o volume para 30"): aplicado no mixer ALSA com amixer (--mixer-card /
---mixer-control; por padrão o 1º controle conhecido: Master, PCM, Speaker...). Sem amixer (PC sem ALSA)
-ou com --mixer-control soft, vira um ganho por software no áudio tocado.
+Volume ("Oi Minnie, abaixa o volume para 30"): aplicado com amixer no mixer ALSA da placa do
+--output-device (o "(hw:N,M)" do nome), no 1º controle conhecido: Master, PCM, Playback, Speaker...
+--mixer-card / --mixer-control escolhem outro. Sem amixer (PC sem ALSA) ou com --mixer-control soft,
+vira um ganho por software no áudio tocado.
 
     python client.py --server ws://192.168.1.229:8765/ws
     python client.py --list-devices
+    python client.py --mixer-info         # placa/controle escolhidos e os controles da placa
     python client.py --volume 40          # só ajusta o volume e sai (testar o mixer)
 """
 import argparse
@@ -33,7 +35,9 @@ import websockets
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RESPEAKER_BUTTON_GPIO = 17  # botão do ReSpeaker 2-Mic Pi HAT
-MIXER_CONTROLS = ("Master", "PCM", "Speaker", "Playback", "Headphone", "Digital")  # ordem de preferência
+# Ordem de preferência. No ReSpeaker (wm8960) não há Master/PCM: "Playback" é o volume digital (DAC),
+# que vale para o alto-falante e para o P2; "Speaker"/"Headphone" só mexem numa das saídas.
+MIXER_CONTROLS = ("Master", "PCM", "Playback", "Speaker", "Headphone", "Digital")
 
 
 class Player:
@@ -108,7 +112,10 @@ class Volume:
 
     def __init__(self, player: Player, card, control):
         self.player = player
-        self.card = card
+        self.output_name = self._output_name(player.device)
+        # sem --mixer-card: a placa de onde o áudio realmente sai, não a placa padrão do ALSA
+        # (no Pi a padrão costuma ser o fone do Pi ou o PipeWire, e o ReSpeaker não mudaria)
+        self.card = card if card is not None else self._card_of(self.output_name)
         self.soft_value = 100
         if control and control.lower() == "soft":
             self.control = None
@@ -121,6 +128,30 @@ class Volume:
     def backend(self) -> str:
         card = f" -c {self.card}" if self.card is not None else ""
         return f"amixer{card} '{self.control}'" if self.control else "software"
+
+    @staticmethod
+    def _output_name(device) -> str:
+        try:
+            return sd.query_devices(device, "output")["name"]
+        except Exception:  # noqa: BLE001
+            return ""
+
+    @staticmethod
+    def _card_of(name: str):
+        m = re.search(r"\(hw:(\d+),\d+\)", name)
+        return m.group(1) if m else None
+
+    def info(self) -> str:
+        lines = [f"Saída de áudio: {self.output_name or '?'}", f"Volume: {self.backend}"]
+        if shutil.which("amixer"):
+            try:
+                names = re.findall(r"Simple mixer control '([^']+)'", self._amixer("scontrols"))
+                for n in names:
+                    m = re.search(r"\[(\d+)%\]", self._amixer("sget", n))
+                    lines.append(f"  {'*' if n == self.control else ' '} {n}" + (f": {m.group(1)}%" if m else ""))
+            except (subprocess.SubprocessError, OSError) as exc:
+                lines.append(f"  amixer falhou: {exc}")
+        return "\n".join(lines)
 
     def _amixer(self, *args) -> str:
         cmd = ["amixer"] + (["-c", str(self.card)] if self.card is not None else []) + ["-M", *args]
@@ -147,6 +178,7 @@ class Volume:
         value = max(0, min(100, int(value)))
         if self.control:
             self._amixer("sset", self.control, f"{value}%")
+            return self.get()  # o que o mixer realmente aplicou
         else:
             self.soft_value = value
             self.player.gain = (value / 100) ** 2  # curva perceptiva aproximada
@@ -180,7 +212,7 @@ class Client:
         self.args = args
         self.player = Player(args.output_device)
         self.volume = Volume(self.player, args.mixer_card, args.mixer_control)
-        print(f"Volume: {self.volume.backend}")
+        print(f"Volume: {self.volume.backend} (saída: {self.volume.output_name or '?'})")
         self.confirm = load_wav(os.path.join(HERE, "confirm.wav"))
         in_info = sd.query_devices(args.input_device, "input")
         self.samplerate = args.samplerate or int(in_info["default_samplerate"])
@@ -306,7 +338,7 @@ class Client:
         try:
             value = await asyncio.to_thread(self.volume.change, m.get("value"), m.get("delta"))
             reply.update(ok=True, value=value)
-            print(f"\n[volume] {value}%", flush=True)
+            print(f"\n[volume] {value}% via {self.volume.backend}", flush=True)
         except Exception as exc:  # noqa: BLE001 (amixer ausente/falhou, controle errado...)
             reply.update(ok=False, error=str(exc))
             print(f"\n[volume] falhou: {exc}", file=sys.stderr, flush=True)
@@ -399,10 +431,11 @@ def main():
              "estiver instalado; -1 desliga). Env: ASSISTANT_BUTTON_GPIO",
     )
     parser.add_argument("--mixer-card", default=os.getenv("ASSISTANT_MIXER_CARD"),
-                        help="Placa ALSA do volume (amixer -c; índice ou nome, ex.: seeed2micvoicec). Padrão: default")
+                        help="Placa ALSA do volume (amixer -c; índice ou nome). Padrão: a do --output-device")
     parser.add_argument("--mixer-control", default=os.getenv("ASSISTANT_MIXER_CONTROL"),
                         help=f"Controle do volume (padrão: o 1º de {', '.join(MIXER_CONTROLS)}; 'soft' = por software)")
     parser.add_argument("--volume", type=int, default=None, help="Só ajusta o volume (0-100) e sai")
+    parser.add_argument("--mixer-info", action="store_true", help="Mostra a placa/controle do volume e sai")
     parser.add_argument("--list-devices", action="store_true")
     parser.add_argument("--meter", action="store_true", help="Só mostra o nível do microfone (diagnóstico)")
     args = parser.parse_args()
@@ -414,9 +447,11 @@ def main():
     if args.list_devices:
         print(sd.query_devices())
         return
-    if args.volume is not None:
+    if args.volume is not None or args.mixer_info:
         vol = Volume(Player(args.output_device), args.mixer_card, args.mixer_control)
-        print(f"Volume ({vol.backend}): {vol.set(args.volume)}%")
+        if args.volume is not None:
+            print(f"Volume ({vol.backend}): {vol.set(args.volume)}%")
+        print(vol.info())
         return
     try:
         client = Client(args)
