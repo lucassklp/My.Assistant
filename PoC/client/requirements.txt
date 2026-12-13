@@ -1,3 +1,6 @@
 websockets>=12
 sounddevice>=0.4
 numpy
+# botão do ReSpeaker (só no Pi). Precisa de um backend de GPIO: lgpio/RPi.GPIO do sistema
+# (venv criado com --system-site-packages) ou "pip install rpi-lgpio".
+gpiozero; platform_machine == "aarch64" or platform_machine == "armv7l"

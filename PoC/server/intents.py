@@ -18,6 +18,7 @@ class Intent(Enum):
     RUN = 3
     YES = 4
     NO = 5
+    STOP = 6
 
 
 @dataclass
@@ -38,7 +39,17 @@ def normalize(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+# Com o grupo 2 sendo o parâmetro, recuperado do texto original (com acentos) em get_intent.
+_PLAY_VERBS = r"toque|toca|tocar|toc[ae] pra mim|coloque|coloca|colocar|bota|bote|botar|poe|ponha|quero ouvir|reproduza|reproduz|play"
+_PLAY_OBJ = r"(?:\s+(?:a|uma|o|um)?\s*(?:musica|cancao|som))?(?:\s+(?:de|do|da|pra mim|para mim))?"
+
 dictionary = {
+    Intent.PLAY: [re.compile(rf"^(?:minnie\s+)?(?:por favor\s+)?(?:pode\s+)?((?:{_PLAY_VERBS}){_PLAY_OBJ})\b(.*)")],
+    # frase curta e inteira: "para" também é preposição; só é usada com música tocando
+    Intent.STOP: [re.compile(
+        r"^(?:pode\s+)?(?:para|pare|parar|paralisa|chega|desliga|desligar|stop|cancela|cancelar|pausa|pausar)"
+        r"(?:\s+(?:a\s+)?(?:musica|som|isso))?(?:\s+(?:por favor|minnie|mini))?$"
+    )],
     Intent.SEARCH: [re.compile(r"^(pesquise sobre|pesquise|pesquisa sobre|pesquisa|procure sobre|procure)\b(.*)")],
     Intent.YES: [re.compile(r"^(sim|claro|com certeza|pode ser|pode|ok)\b")],
     Intent.NO: [re.compile(r"^(nao|de jeito nenhum|de forma alguma|nem pensar|nunca)\b")],
@@ -65,12 +76,14 @@ def find_wake_word(text: str) -> tuple[bool, str]:
     m = _WAKE_RE.search(norm)
     if not m:
         return False, ""
-    rest_norm = norm[m.end():].strip()
-    # recupera o trecho original (com acentos) correspondente ao restante
-    words_rest = len(rest_norm.split())
-    original_words = text.split()
-    rest = " ".join(original_words[-words_rest:]) if words_rest else ""
-    return True, rest.strip(" ,.!?")
+    return True, _original_tail(text, norm[m.end():])
+
+
+def _original_tail(text: str, tail_norm: str) -> str:
+    """Trecho final do texto original (com acentos) com o mesmo número de palavras de tail_norm."""
+    n = len(tail_norm.split())
+    rest = " ".join(text.split()[-n:]) if n else ""
+    return rest.strip(" ,.!?")
 
 
 def get_intent(utterance: str) -> IntentData:
@@ -79,6 +92,10 @@ def get_intent(utterance: str) -> IntentData:
         for regex in regexes:
             m = regex.match(norm)
             if m:
-                params = [m.group(2).strip()] if intent == Intent.SEARCH and m.lastindex and m.lastindex >= 2 else []
+                params = []
+                if intent == Intent.SEARCH and m.lastindex and m.lastindex >= 2:
+                    params = [m.group(2).strip()]
+                elif intent == Intent.PLAY:
+                    params = [_original_tail(utterance, m.group(2))]
                 return IntentData(intent, utterance, params)
     return IntentData(Intent.UNRECOGNIZED, utterance)

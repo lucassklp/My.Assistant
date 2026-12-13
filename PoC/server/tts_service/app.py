@@ -31,7 +31,10 @@ TTS_VOICE = os.getenv("TTS_VOICE", "minnie")
 TTS_LANGUAGE = os.getenv("TTS_LANGUAGE", "Portuguese")
 # Passos do codec por chunk de streaming (12 ≈ 1s de áudio). Menor = primeiro áudio mais cedo.
 TTS_CHUNK_STEPS = int(os.getenv("TTS_CHUNK_STEPS", "6"))
-# Amostragem mais conservadora = menos variação de timbre/sotaque entre frases.
+# Decodificação gulosa (sem sorteio): o tom da voz varia bem menos entre frases
+# (medido: espalhamento do F0 entre frases 3,9 -> 2,3 semitons, sem perder inteligibilidade).
+# Com TTS_DO_SAMPLE=true, valem a temperatura e o top_k abaixo.
+TTS_DO_SAMPLE = os.getenv("TTS_DO_SAMPLE", "false").strip().lower() in ("1", "true", "yes")
 TTS_TEMPERATURE = float(os.getenv("TTS_TEMPERATURE", "0.6"))
 TTS_TOP_K = int(os.getenv("TTS_TOP_K", "30"))
 # Seed fixa antes de cada geração (vazio = aleatório).
@@ -89,6 +92,7 @@ def synth_stream(text: str):
             chunk_size=TTS_CHUNK_STEPS,
             temperature=TTS_TEMPERATURE,
             top_k=TTS_TOP_K,
+            do_sample=TTS_DO_SAMPLE,
             instruct=TTS_INSTRUCT or None,
         ):
             if first is None:

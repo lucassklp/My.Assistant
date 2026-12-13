@@ -39,6 +39,12 @@ WAKE_GREETINGS = _list("WAKE_GREETINGS", "oi,hey,hei,ei,e ai,eai,ai")
 WAKE_NAMES = _list("WAKE_NAMES", "minnie,mini,minie,minni,miny,mine")
 LISTEN_TIMEOUT_S = float(os.getenv("LISTEN_TIMEOUT_S", "8"))
 
+# Modo conversa: depois de acordar, continua ouvindo sem wake word até a LLM marcar o fim
+# (despedida / "não, era só isso") com CONVERSATION_END_MARKER, ou até o silêncio abaixo.
+CONVERSATION_END_MARKER = os.getenv("CONVERSATION_END_MARKER", "[FIM]")
+CONVERSATION_SILENCE_TIMEOUT_S = float(os.getenv("CONVERSATION_SILENCE_TIMEOUT_S", "10"))  # 0 = sem limite
+CONVERSATION_MAX_MESSAGES = int(os.getenv("CONVERSATION_MAX_MESSAGES", "30"))
+
 # LLM
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "ollama")  # ollama | openrouter
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434")
@@ -58,6 +64,20 @@ SYSTEM_PROMPT = os.getenv(
     "sem markdown, sem listas, sem emojis e sem tags. Seja breve: no máximo 3 ou 4 frases curtas, "
     "a menos que peçam mais detalhes.",
 )
+# Regras do modo conversa, sempre anexadas ao SYSTEM_PROMPT (mesmo se ele vier do .env).
+CONVERSATION_PROMPT = os.getenv(
+    "CONVERSATION_PROMPT",
+    "Isto é uma conversa por voz que continua até a pessoa encerrar. "
+    "Quando sua resposta resolver o assunto (uma pergunta respondida, um pedido atendido), termine com uma "
+    "pergunta curta e variada para saber se ela precisa de mais algo, como \"Posso ajudar em mais alguma coisa?\" "
+    "ou \"Quer saber mais alguma coisa?\". Não faça essa pergunta quando a pessoa estiver no meio de um assunto, "
+    "pedindo continuação ou detalhes. "
+    "Quando a pessoa disser que não precisa de mais nada (\"não, era só isso\", \"não, obrigado\", \"tá ótimo\") "
+    "ou se despedir (\"tchau\", \"valeu, Minnie\", \"boa noite\"), responda só com uma despedida curtíssima e "
+    "escreva {marker} no final. Se ela responder com um novo pedido, continue normalmente. "
+    "Um \"obrigado\" no meio de um assunto, seguido de outro pedido, não encerra a conversa. "
+    "Nunca escreva {marker} em nenhuma outra situação.",
+).replace("{marker}", CONVERSATION_END_MARKER)
 LLM_FALLBACK_TEXT = os.getenv(
     "LLM_FALLBACK_TEXT", "Desculpe, não consegui acessar o modelo de linguagem agora."
 )
@@ -66,3 +86,19 @@ LLM_FALLBACK_TEXT = os.getenv(
 TTS_URL = os.getenv("TTS_URL", "http://127.0.0.1:8766")
 # Depois da 1ª frase, junta as frases já prontas do LLM até este tamanho por chamada de TTS.
 TTS_GROUP_MAX_CHARS = int(os.getenv("TTS_GROUP_MAX_CHARS", "300"))
+
+# Música (YouTube via yt-dlp + ffmpeg): "Oi Minnie, toca <música>"
+MUSIC_CACHE_DIR = os.getenv("MUSIC_CACHE_DIR", os.path.join(HERE, "cache", "music"))
+MUSIC_CACHE_MAX_MB = int(os.getenv("MUSIC_CACHE_MAX_MB", "2000"))  # 0 = sem limite
+MUSIC_SAMPLE_RATE = int(os.getenv("MUSIC_SAMPLE_RATE", "48000"))
+MUSIC_VOLUME = float(os.getenv("MUSIC_VOLUME", "0.7"))  # ganho aplicado no ffmpeg
+MUSIC_DUCK_GAIN = float(os.getenv("MUSIC_DUCK_GAIN", "0.2"))  # volume enquanto ouve um comando
+MUSIC_SEARCH_RESULTS = int(os.getenv("MUSIC_SEARCH_RESULTS", "5"))
+MUSIC_MAX_DURATION_S = float(os.getenv("MUSIC_MAX_DURATION_S", "900"))  # ignora vídeos mais longos
+MUSIC_LEAD_S = float(os.getenv("MUSIC_LEAD_S", "1.0"))  # quanto o servidor manda adiantado ao cliente
+MUSIC_WAKE_MAX_UTT_S = float(os.getenv("MUSIC_WAKE_MAX_UTT_S", "6"))  # com música, corta utterances longas
+MUSIC_JS_RUNTIME = os.getenv("MUSIC_JS_RUNTIME", "node")  # o YouTube exige um runtime JS (node | deno)
+MUSIC_ANNOUNCE_TEXT = os.getenv("MUSIC_ANNOUNCE_TEXT", "Vou tocar {title} para você.")
+MUSIC_NOT_FOUND_TEXT = os.getenv("MUSIC_NOT_FOUND_TEXT", "Não encontrei essa música no YouTube.")
+MUSIC_ERROR_TEXT = os.getenv("MUSIC_ERROR_TEXT", "Desculpe, não consegui tocar essa música.")
+MUSIC_ASK_TEXT = os.getenv("MUSIC_ASK_TEXT", "Qual música você quer ouvir?")

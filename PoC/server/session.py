@@ -2,8 +2,14 @@
 Máquina de estados de uma conexão (um Pi). Porta do fluxo de src/main.py +
 src/dialogs/wake_up_word_dialog.py + src/dialogs/search_dialog.py:
 
-  idle ──(wake word no parcial)──▶ listening ──(utterance final)──▶ thinking ──▶ speaking ──(playback_done)──▶ idle
-                                       └──(timeout sem fala)──▶ idle
+  idle ──(wake word)──▶ listening ──(utterance final)──▶ thinking ──▶ speaking ──(playback_done)──▶ listening
+                            ▲   └──(silêncio)──▶ idle                                              │
+                            └────────────── modo conversa: sem wake word ──────────────────────────┘
+                                                  (a LLM marca o fim com [FIM] ──▶ idle)
+
+  "toca xyz": thinking (busca no YouTube) ──▶ speaking ("Vou tocar ...") ──▶ playing ──(fim/stop)──▶ idle
+  Em playing o mic fica aberto só para a wake word: ela abaixa a música (duck) e vai para listening;
+  "para" encerra a música, outro comando troca a música pela resposta, silêncio volta para playing.
 
 Half-duplex: em thinking/speaking o áudio recebido é descartado.
 """
@@ -19,14 +25,19 @@ from fastapi import WebSocket
 
 import config
 import llm
+import music
 import tts_client
-from intents import find_wake_word, get_intent
+from intents import Intent, find_wake_word, get_intent, normalize
 from stt.base import SAMPLE_RATE, StreamingSession, StreamingSTT
 from vad import Endpointer
 
 log = logging.getLogger("session")
 
 AUDIO_STATS_INTERVAL_S = 5.0
+NOISE_MAX_CHARS = 2  # em conversa, utterances desse tamanho ("é", "ah", "hm") são tratadas como ruído
+MIC_STATES = ("idle", "listening", "playing")  # estados em que o áudio do mic é processado
+MUSIC_BLOCK_S = 0.1  # tamanho de cada bloco de música enviado ao cliente
+MUSIC_FIRST_PCM_TIMEOUT_S = 30.0
 
 
 class Session:
@@ -36,12 +47,18 @@ class Session:
         self.state = "idle"
         self.endpointer = Endpointer()
         self.utt: StreamingSession | None = None
+        self.utt_t0 = 0.0
         self.woke_in_utt = False
         self.resampler: soxr.ResampleStream | None = None
-        self.history: deque[dict] = deque(maxlen=8)  # últimas trocas, para perguntas de continuação
+        self.history: deque[dict] = deque(maxlen=config.CONVERSATION_MAX_MESSAGES)  # da conversa atual
+        self.in_conversation = False
         self.listen_deadline = 0.0
         self.playback_done = asyncio.Event()
         self.response_task: asyncio.Task | None = None
+        self.music_task: asyncio.Task | None = None
+        self.music_ducked = False
+        self.awaiting_music_query = False  # "toca" sem nome: a próxima fala é a música
+        self.background: set[asyncio.Task] = set()
         self.send_lock = asyncio.Lock()
         # diagnóstico do áudio recebido (logado a cada AUDIO_STATS_INTERVAL_S)
         self.stats_t0 = time.monotonic()
@@ -65,6 +82,14 @@ class Session:
         self.state = state
         await self.send_json({"type": "state", "value": state})
 
+    @property
+    def connected(self) -> bool:
+        return self.ws.client_state.name == "CONNECTED"
+
+    @property
+    def music_active(self) -> bool:
+        return self.music_task is not None and not self.music_task.done()
+
     # --- loop principal -----------------------------------------------------------
     async def run(self):
         await self.set_state("idle")
@@ -80,8 +105,9 @@ class Session:
                     await self._on_audio(msg["bytes"])
         finally:
             timeout_task.cancel()
-            if self.response_task:
-                self.response_task.cancel()
+            for task in (self.response_task, self.music_task):
+                if task:
+                    task.cancel()
             if self.utt:
                 await asyncio.to_thread(self.utt.finalize)
 
@@ -93,6 +119,13 @@ class Session:
             log.info("cliente conectado: %s", msg)
         elif kind == "playback_done":
             self.playback_done.set()
+        elif kind == "stop_music":  # Enter / botão no cliente
+            if self.music_active:
+                log.info("música parada pelo cliente")
+                await self._stop_music()
+                self._end_conversation("música parada")
+                if self.state in MIC_STATES:
+                    await self.set_state("idle")
 
     # --- áudio do microfone -------------------------------------------------------
     def _audio_stats(self, raw: np.ndarray, nbytes: int):
@@ -116,7 +149,7 @@ class Session:
     async def _on_audio(self, data: bytes):
         raw = np.frombuffer(data, dtype=np.int16)
         self._audio_stats(raw, len(data))
-        if self.state not in ("idle", "listening"):
+        if self.state not in MIC_STATES:
             return  # half-duplex
         pcm = raw.astype(np.float32) / 32768.0
         if self.resampler:
@@ -124,60 +157,116 @@ class Session:
         for kind, audio in self.endpointer.process(pcm):
             if kind == "start":
                 self.utt = self.stt.start()
+                self.utt_t0 = time.monotonic()
                 self.woke_in_utt = False
                 await self._feed(audio)
             elif kind == "audio" and self.utt:
                 await self._feed(audio)
+                if (
+                    self.state == "playing" and self.utt and not self.woke_in_utt
+                    and time.monotonic() - self.utt_t0 > config.MUSIC_WAKE_MAX_UTT_S
+                ):
+                    self._discard_utt()  # a música (cantoria) virou uma utterance sem fim
             elif kind == "end" and self.utt:
                 utt, self.utt = self.utt, None
                 final = await asyncio.to_thread(utt.finalize)
                 await self._on_final(final)
-            if self.state not in ("idle", "listening"):
+            if self.state not in MIC_STATES:
                 return  # uma resposta começou: descarta o resto
+
+    def _discard_utt(self):
+        utt, self.utt = self.utt, None
+        self.endpointer.reset()
+        task = asyncio.create_task(asyncio.to_thread(utt.finalize))  # libera a thread do STT
+        self.background.add(task)
+        task.add_done_callback(self.background.discard)
 
     async def _feed(self, audio: np.ndarray):
         partial = await asyncio.to_thread(self.utt.feed, audio)
         if not partial:
             return
-        await self.send_json({"type": "partial", "text": partial})
-        if self.state == "idle" and not self.woke_in_utt:
+        if self.state != "playing":  # com música, os parciais são só a letra
+            await self.send_json({"type": "partial", "text": partial})
+        if self.state in ("idle", "playing") and not self.woke_in_utt:
             found, _ = find_wake_word(partial)
             if found:
                 self.woke_in_utt = True
                 await self._wake()
 
     async def _wake(self):
-        log.info("wake word detectada")
+        log.info("wake word detectada: conversa iniciada%s", " (com música tocando)" if self.music_active else "")
+        self.in_conversation = True
+        self.history.clear()
+        if self.music_active and not self.music_ducked:
+            self.music_ducked = True
+            await self.send_json({"type": "duck", "value": config.MUSIC_DUCK_GAIN})
         await self.set_state("listening")
         await self.send_json({"type": "play_sound", "name": "confirm"})
-        self.listen_deadline = time.monotonic() + config.LISTEN_TIMEOUT_S
+        self._renew_deadline()
 
     async def _on_final(self, text: str):
         text = text.strip()
         log.info("final: %r", text)
-        await self.send_json({"type": "transcript", "text": text})
+        if self.state != "playing" or self.woke_in_utt:
+            await self.send_json({"type": "transcript", "text": text})
         if not text:
             return
-        if self.state == "idle" or self.woke_in_utt:
-            found, rest = find_wake_word(text)
+        found, rest = find_wake_word(text)
+        if self.state in ("idle", "playing") or self.woke_in_utt:
             if not (found or self.woke_in_utt):
-                return  # fala sem wake word: ignora
-            if self.state == "idle":
+                return  # fala (ou letra da música) sem wake word: ignora
+            if self.state in ("idle", "playing"):
                 await self._wake()  # wake word só apareceu na final
             if rest:
-                self._start_response(rest)  # "oi minnie, pesquise sobre a lua"
+                await self._command(rest)  # "oi minnie, pesquise sobre a lua"
             else:
-                self.listen_deadline = time.monotonic() + config.LISTEN_TIMEOUT_S
+                self._renew_deadline()
             return
-        if self.state == "listening":
-            self._start_response(text)
+        if self.state != "listening":
+            return
+        if found:  # "Oi Minnie" repetido no meio da conversa: usa só o resto
+            text = rest
+            if not text:
+                await self.send_json({"type": "play_sound", "name": "confirm"})
+                self._renew_deadline()
+                return
+        if len(normalize(text).replace(" ", "")) <= NOISE_MAX_CHARS:
+            log.info("ignorado (ruído?): %r", text)
+            return
+        await self._command(text)
+
+    async def _command(self, text: str):
+        if self.music_active:
+            await self._stop_music()
+            if get_intent(text).matches(Intent.STOP):
+                log.info("música parada por voz: %r", text)
+                self._end_conversation("música parada")
+                await self.set_state("idle")
+                return
+        self._start_response(text)
+
+    def _renew_deadline(self):
+        timeout = config.CONVERSATION_SILENCE_TIMEOUT_S if self.history else config.LISTEN_TIMEOUT_S
+        self.listen_deadline = time.monotonic() + timeout if timeout > 0 else float("inf")
+
+    def _end_conversation(self, reason: str):
+        if self.in_conversation:
+            log.info("conversa encerrada (%s)", reason)
+        self.in_conversation = False
+        self.awaiting_music_query = False
+        self.history.clear()
 
     async def _listen_timeout_loop(self):
         while True:
             await asyncio.sleep(0.5)
             if self.state == "listening" and self.utt is None and time.monotonic() > self.listen_deadline:
-                log.info("timeout esperando comando")
-                await self.set_state("idle")
+                self._end_conversation("silêncio")
+                if self.music_active:  # ninguém pediu nada: a música volta ao volume normal
+                    self.music_ducked = False
+                    await self.send_json({"type": "duck", "value": 1.0})
+                    await self.set_state("playing")
+                else:
+                    await self.set_state("idle")
 
     # --- resposta -----------------------------------------------------------------
     def _start_response(self, text: str):
@@ -188,68 +277,214 @@ class Session:
 
     async def _respond(self, text: str):
         t0 = time.perf_counter()
+        flags: dict = {}
+        next_state = "idle"  # listening = continua a conversa; playing = música começou
         try:
             await self.set_state("thinking")
             intent = get_intent(text)
-            # SEARCH e UNRECOGNIZED vão para o LLM com o texto original (com acentos);
-            # outras intents (PLAY, RUN...) podem ganhar handlers próprios aqui no futuro.
-            prompt = text
             log.info("comando: %r (intent %s)", text, intent.intent.name)
-            self.history.append({"role": "user", "content": prompt})
-
-            # LLM produz frases numa fila enquanto o TTS fala as anteriores
-            sentences: asyncio.Queue[str | None] = asyncio.Queue()
-
-            async def produce():
-                try:
-                    async for s in llm.stream_sentences(list(self.history)):
-                        log.info("LLM (+%.2fs): %s", time.perf_counter() - t0, s)
-                        await sentences.put(s)
-                finally:
-                    await sentences.put(None)
-
-            producer = asyncio.create_task(produce())
-            answer: list[str] = []
-            first_audio = True
-            done = False
-            while not done and (sentence := await sentences.get()) is not None:
-                # A 1ª frase vai sozinha (latência). Depois junta tudo que o LLM já
-                # mandou num bloco só: menos emendas = voz mais consistente.
-                if not first_audio:
-                    while len(sentence) < config.TTS_GROUP_MAX_CHARS and not sentences.empty():
-                        nxt = sentences.get_nowait()
-                        if nxt is None:
-                            done = True
-                            break
-                        sentence = f"{sentence} {nxt}"
-                answer.append(sentence)
-                started = False
-                async for sr, pcm in tts_client.synth_stream(sentence):
-                    if not started:
-                        if first_audio:
-                            log.info("1º áudio em %.2fs após o fim da fala", time.perf_counter() - t0)
-                            await self.set_state("speaking")
-                            first_audio = False
-                        await self.send_json({"type": "audio_start", "sample_rate": sr})
-                        started = True
-                    await self.send_bytes(pcm)
-                if started:
-                    await self.send_json({"type": "audio_end"})
-            await producer
-            self.history.append({"role": "assistant", "content": " ".join(answer)})
-
-            await self.send_json({"type": "response_end"})
-            if not first_audio:
-                try:
-                    await asyncio.wait_for(self.playback_done.wait(), timeout=120)
-                except asyncio.TimeoutError:
-                    log.warning("cliente não confirmou o fim da reprodução")
+            if self.awaiting_music_query and not intent.matches(Intent.PLAY):
+                self.awaiting_music_query = False
+                next_state = await self._play(text, text, t0)  # resposta a "Qual música você quer ouvir?"
+            elif intent.matches(Intent.PLAY):
+                next_state = await self._play(text, intent.parameters[0] if intent.parameters else "", t0)
+            else:
+                # SEARCH e UNRECOGNIZED vão para o LLM com o texto original (com acentos)
+                next_state = await self._answer_llm(text, flags, t0)
         except asyncio.CancelledError:
             raise
         except Exception:
             log.exception("erro ao responder")
         finally:
-            if self.ws.client_state.name == "CONNECTED":
+            if self.connected:
                 self.endpointer.reset()
                 self.utt = None
-                await self.set_state("idle")
+                if next_state == "listening":
+                    self._renew_deadline()
+                    await self.set_state("listening")
+                elif next_state == "playing":
+                    self._end_conversation("música")
+                    await self.set_state("playing")
+                else:
+                    self._end_conversation("despedida" if flags.get("end") else "erro")
+                    await self.set_state("idle")
+
+    async def _tts_to_client(self, text: str, t0: float, first_audio: bool) -> bool:
+        """Sintetiza e manda uma fala; devolve o novo first_audio (False depois do 1º áudio)."""
+        started = False
+        async for sr, pcm in tts_client.synth_stream(text):
+            if not started:
+                if first_audio:
+                    log.info("1º áudio em %.2fs após o fim da fala", time.perf_counter() - t0)
+                    await self.set_state("speaking")
+                    first_audio = False
+                await self.send_json({"type": "audio_start", "sample_rate": sr})
+                started = True
+            await self.send_bytes(pcm)
+        if started:
+            await self.send_json({"type": "audio_end"})
+        return first_audio
+
+    async def _finish_reply(self, first_audio: bool):
+        """Fim da resposta falada: espera o cliente terminar de tocar."""
+        await self.send_json({"type": "response_end"})
+        if not first_audio:
+            try:
+                await asyncio.wait_for(self.playback_done.wait(), timeout=120)
+            except asyncio.TimeoutError:
+                log.warning("cliente não confirmou o fim da reprodução")
+
+    async def _say(self, text: str, t0: float) -> None:
+        """Resposta curta e fixa (sem LLM), registrada no histórico."""
+        self.history.append({"role": "assistant", "content": text})
+        await self._finish_reply(await self._tts_to_client(text, t0, True))
+
+    async def _answer_llm(self, text: str, flags: dict, t0: float) -> str:
+        self.history.append({"role": "user", "content": text})
+
+        # LLM produz frases numa fila enquanto o TTS fala as anteriores
+        sentences: asyncio.Queue[str | None] = asyncio.Queue()
+
+        async def produce():
+            try:
+                async for s in llm.stream_sentences(list(self.history), flags):
+                    log.info("LLM (+%.2fs): %s", time.perf_counter() - t0, s)
+                    await sentences.put(s)
+            finally:
+                await sentences.put(None)
+
+        producer = asyncio.create_task(produce())
+        answer: list[str] = []
+        first_audio = True
+        done = False
+        while not done and (sentence := await sentences.get()) is not None:
+            # A 1ª frase vai sozinha (latência). Depois junta tudo que o LLM já
+            # mandou num bloco só: menos emendas = voz mais consistente.
+            if not first_audio:
+                while len(sentence) < config.TTS_GROUP_MAX_CHARS and not sentences.empty():
+                    nxt = sentences.get_nowait()
+                    if nxt is None:
+                        done = True
+                        break
+                    sentence = f"{sentence} {nxt}"
+            answer.append(sentence)
+            first_audio = await self._tts_to_client(sentence, t0, first_audio)
+        await producer
+        self.history.append({"role": "assistant", "content": " ".join(answer)})
+        await self._finish_reply(first_audio)
+        return "listening" if self.in_conversation and not flags.get("end") else "idle"
+
+    # --- música -------------------------------------------------------------------
+    async def _play(self, text: str, query: str, t0: float) -> str:
+        self.history.append({"role": "user", "content": text})
+        keep = "listening" if self.in_conversation else "idle"
+        if not query:
+            self.awaiting_music_query = True
+            await self._say(config.MUSIC_ASK_TEXT, t0)
+            return keep
+
+        track = await asyncio.to_thread(music.search, query)
+        if not track:
+            log.info("música não encontrada: %r (+%.2fs)", query, time.perf_counter() - t0)
+            await self._say(config.MUSIC_NOT_FOUND_TEXT, t0)
+            return keep
+        title = music.spoken_title(track.title)
+        log.info("música: %r -> %s %r (+%.2fs)", query, track.id, track.title, time.perf_counter() - t0)
+
+        # download/decodificação começam já, em paralelo com o anúncio
+        pcm_q: asyncio.Queue = asyncio.Queue()
+        producer = asyncio.create_task(self._fill_music(track, pcm_q))
+        try:
+            announce = config.MUSIC_ANNOUNCE_TEXT.format(title=title)
+            self.history.append({"role": "assistant", "content": announce})
+            first_audio = await self._tts_to_client(announce, t0, True)
+            first = await asyncio.wait_for(pcm_q.get(), timeout=MUSIC_FIRST_PCM_TIMEOUT_S)
+            if not isinstance(first, bytes):
+                raise first if isinstance(first, Exception) else RuntimeError("música vazia")
+        except Exception as exc:  # noqa: BLE001
+            producer.cancel()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            log.error("falha ao tocar %s: %s", track.id, exc)
+            await self._say(config.MUSIC_ERROR_TEXT, t0)
+            return keep
+        log.info("1º PCM da música em %.2fs após o fim da fala%s", time.perf_counter() - t0,
+                 "" if first_audio is False else " (anúncio sem áudio)")
+        self.music_ducked = False
+        self.music_task = asyncio.create_task(self._stream_music(track, first, pcm_q, producer))
+        return "playing"
+
+    async def _fill_music(self, track: music.Track, q: asyncio.Queue):
+        """Lê o PCM na velocidade máxima (o download não fica preso ao ritmo da reprodução)."""
+        try:
+            async for pcm in music.stream_pcm(track):
+                q.put_nowait(pcm)
+            q.put_nowait(None)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            q.put_nowait(exc)
+
+    async def _stream_music(self, track: music.Track, first: bytes, q: asyncio.Queue, producer: asyncio.Task):
+        sr = config.MUSIC_SAMPLE_RATE
+        block = int(sr * MUSIC_BLOCK_S) * 2
+        finished = False
+        try:
+            await self.send_json({"type": "audio_start", "sample_rate": sr, "kind": "music"})
+            t_start, sent_s, buf, item = time.monotonic(), 0.0, b"", first
+
+            async def send_paced(piece: bytes):
+                # manda em tempo real, no máximo MUSIC_LEAD_S adiantado (parar/abaixar responde rápido)
+                nonlocal t_start, sent_s
+                ahead = sent_s - (time.monotonic() - t_start)
+                if ahead < 0:  # o download atrasou: recomeça o relógio
+                    t_start = time.monotonic() - sent_s
+                elif ahead > config.MUSIC_LEAD_S:
+                    await asyncio.sleep(ahead - config.MUSIC_LEAD_S)
+                await self.send_bytes(piece)
+                sent_s += len(piece) / 2 / sr
+
+            while item is not None:
+                if isinstance(item, Exception):
+                    raise item
+                buf += item
+                while len(buf) >= block:
+                    piece, buf = buf[:block], buf[block:]
+                    await send_paced(piece)
+                item = await q.get()
+            if buf:
+                await send_paced(buf)
+            await self.send_json({"type": "audio_end"})
+            self.playback_done.clear()
+            await self.send_json({"type": "response_end"})
+            try:
+                await asyncio.wait_for(self.playback_done.wait(), timeout=config.MUSIC_LEAD_S + 15)
+            except asyncio.TimeoutError:
+                log.warning("cliente não confirmou o fim da música")
+            finished = True
+            log.info("música terminou: %s (%.0fs)", track.id, sent_s)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.error("erro durante a música %s: %s", track.id, exc)
+            await self.send_json({"type": "stop_audio"})
+            finished = True
+        finally:
+            producer.cancel()
+            if finished and self.connected:
+                if self.music_ducked:
+                    self.music_ducked = False
+                    await self.send_json({"type": "duck", "value": 1.0})
+                if self.state == "playing":
+                    await self.set_state("idle")
+
+    async def _stop_music(self):
+        task, self.music_task = self.music_task, None
+        if task and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        self.music_ducked = False
+        await self.send_json({"type": "stop_audio"})

@@ -17,6 +17,7 @@ dependencies = [
     "transformers>=5.13",
     "accelerate",
     "librosa",
+    "yt-dlp[default]>=2026.12.12",
 ]
 
 [project.optional-dependencies]

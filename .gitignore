@@ -8,3 +8,5 @@ __pycache__
 .env
 PoC/server/tts_service/voices/*_candidate_*.wav
 out_e2e*.wav
+PoC/server/cache/
+out_music*.wav

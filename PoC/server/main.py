@@ -16,7 +16,7 @@ from session import Session
 from stt.base import load_engine
 
 logging.basicConfig(level=logging.WARNING, format="%(asctime)s [%(name)s] %(message)s")
-for name in ("main", "session", "stt", "llm"):
+for name in ("main", "session", "stt", "llm", "music"):
     logging.getLogger(name).setLevel(logging.INFO)
 log = logging.getLogger("main")
 

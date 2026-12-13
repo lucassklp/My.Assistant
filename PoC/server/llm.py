@@ -20,6 +20,10 @@ log = logging.getLogger("llm")
 _SENTENCE_END = re.compile(r"(?<=[.!?…])\s+|\n+")
 _MARKDOWN = re.compile(r"[*_#`>|]+")
 _MIN_SENTENCE_CHARS = 12  # evita mandar fragmentos curtíssimos ("Sim.") isolados para o TTS
+# marcador de fim de conversa ("[FIM]"), tolerante a espaços e maiúsculas
+_END_MARKER = re.compile(
+    r"\s*".join(re.escape(c) for c in config.CONVERSATION_END_MARKER if not c.isspace()), re.IGNORECASE
+)
 
 
 def _clean(text: str) -> str:
@@ -99,10 +103,26 @@ def model_name() -> str:
 
 
 # --- divisão em frases ----------------------------------------------------------------
-async def stream_sentences(messages: list[dict]) -> AsyncIterator[str]:
-    """messages no formato chat (sem o system prompt, que é adicionado aqui)."""
+def _speakable(text: str) -> bool:
+    return any(c.isalnum() for c in text)  # descarta sobras como "." depois de tirar o marcador
+
+
+def _strip_marker(text: str, flags: dict) -> str:
+    text, n = _END_MARKER.subn("", text)
+    if n:
+        flags["end"] = True
+    return text
+
+
+async def stream_sentences(messages: list[dict], flags: dict | None = None) -> AsyncIterator[str]:
+    """
+    messages no formato chat (sem o system prompt, que é adicionado aqui).
+    Se a LLM marcar o fim da conversa, o marcador é removido do texto e flags["end"] vira True.
+    """
+    flags = {} if flags is None else flags
     tokens = _PROVIDERS[config.LLM_PROVIDER]
-    full = [{"role": "system", "content": config.SYSTEM_PROMPT}, *messages]
+    system = f"{config.SYSTEM_PROMPT} {config.CONVERSATION_PROMPT}".strip()
+    full = [{"role": "system", "content": system}, *messages]
     buffer = ""
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=5.0)) as client:
@@ -113,14 +133,14 @@ async def stream_sentences(messages: list[dict]) -> AsyncIterator[str]:
                     sentence, buffer = _pop_sentence(buffer)
                     if sentence is None:
                         break
-                    sentence = _clean(sentence)
-                    if sentence:
+                    sentence = _clean(_strip_marker(sentence, flags))
+                    if _speakable(sentence):
                         yield sentence
     except Exception as exc:  # noqa: BLE001
         log.error("Falha no LLM (%s/%s): %s", config.LLM_PROVIDER, model_name(), exc)
         if not buffer.strip():
             yield config.LLM_FALLBACK_TEXT
             return
-    tail = _clean(buffer)
-    if tail:
+    tail = _clean(_strip_marker(buffer, flags))
+    if _speakable(tail):
         yield tail

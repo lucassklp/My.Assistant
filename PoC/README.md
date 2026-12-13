@@ -33,11 +33,13 @@ PoC/
     requirements.txt
   server/                 # roda no PC
     main.py               # FastAPI: /ws e /health
-    session.py            # máquina de estados (idle → listening → thinking → speaking)
+    session.py            # máquina de estados (idle → listening → thinking → speaking / playing)
     vad.py  intents.py  llm.py  tts_client.py  config.py
+    music.py              # busca no YouTube (yt-dlp), toca enquanto baixa (ffmpeg), cache
     stt/                  # nemotron.py (padrão), whisper.py (fallback)
     scripts/test_stt.py   # STT em streaming a partir de um .wav
     scripts/test_e2e.py   # simula o Pi: fala sintetizada -> servidor -> resposta em .wav
+    scripts/test_music.py # busca + download/decodificação de uma música, sem WebSocket
     run.sh                # sobe o TTS e o servidor
     tts_service/          # processo separado (venv próprio) para o TTS
       app.py              # POST /synthesize (streaming PCM)
@@ -100,7 +102,8 @@ scp -r PoC/client pi@<ip-do-pi>:~/assistant-client
 ssh pi@<ip-do-pi>
 cd ~/assistant-client
 sudo apt install -y libportaudio2
-python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+sudo apt install -y python3-lgpio python3-rpi.gpio   # backend do botão (GPIO17) do ReSpeaker
+python3 -m venv --system-site-packages .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python client.py --list-devices                 # descobrir o índice do ReSpeaker
 .venv/bin/python client.py --server ws://192.168.1.229:8765/ws --input-device <idx> --output-device <idx>
 ```
@@ -109,12 +112,36 @@ Também dá para testar o cliente no próprio PC: `python client.py --server ws:
 
 Uso: diga **"Oi Minnie"**, **"Hey Minnie"** ou **"E aí Minnie"** (wake word), espere o *confirm* e faça a pergunta. Também funciona tudo numa frase só: "Oi Minnie, qual é a capital da França?". O STT costuma escrever o nome como "mini" e o "hey" como "ei", então a detecção aceita essas variantes (`WAKE_GREETINGS` × `WAKE_NAMES` no `.env`).
 
+### Modo conversa
+
+Depois da wake word, a Minnie **continua ouvindo**. As perguntas seguintes não precisam de "Oi Minnie" e usam o contexto da conversa ("E quantos habitantes ela tem?"). Quando um assunto parece resolvido, ela pergunta se pode ajudar em mais alguma coisa. A conversa termina:
+
+- **Com uma despedida:** quando você diz que não precisa de mais nada ("não, era só isso", "tchau, Minnie"). A própria LLM classifica isso e escreve um marcador (`[FIM]`) no fim da resposta. O servidor tira o marcador antes do TTS, ela se despede e volta para `idle`.
+- **Por silêncio:** se ninguém falar por `CONVERSATION_SILENCE_TIMEOUT_S` (10s) depois que ela termina de falar.
+
+Cada conversa nova começa sem histórico. Para o cliente, o modo conversa é só o estado `listening`, então nada muda no Pi. As configurações ficam no `.env`: `CONVERSATION_SILENCE_TIMEOUT_S`, `CONVERSATION_MAX_MESSAGES` e `CONVERSATION_END_MARKER`. As regras do prompt estão em `CONVERSATION_PROMPT`, no `config.py`.
+
+### Música
+
+"Oi Minnie, **toca** Garota de Ipanema" (ou "coloca", "bota", "põe", "quero ouvir", "toca a música..."). A Minnie busca no YouTube, pega o melhor resultado (sem lives e com até `MUSIC_MAX_DURATION_S`), diz "Vou tocar *<título>* para você" e toca. "Toca" sozinho faz ela perguntar qual música.
+
+- **Toca enquanto baixa:** depois da busca (~1s), o anúncio e o download começam juntos. O yt-dlp manda o áudio pelo stdout, e o servidor grava em `cache/music/<id>.audio` e passa para o ffmpeg ao mesmo tempo. O PCM (48kHz mono) vai pelo mesmo WebSocket da voz, então o Pi não precisa de nada novo. Na primeira vez a música começa ~8s depois do pedido: o download leva menos de 1s, o resto é o yt-dlp extraindo o vídeo e a espera que o YouTube impõe quando o vídeo tem anúncio. **Do cache**, a música começa logo depois do anúncio.
+- **Cache:** por ID do vídeo, até `MUSIC_CACHE_MAX_MB` (apaga as tocadas há mais tempo).
+- **Parar:** "Oi Minnie" abaixa a música (`MUSIC_DUCK_GAIN`) e espera um comando. "Para", "pare", "chega", "desliga" ou "para a música" param a música. Qualquer outro pedido também para a música e é respondido. Se ninguém falar nada, o volume volta. Também param a música: **Enter** no terminal do cliente e o **botão do ReSpeaker** (GPIO17, `--button-gpio`, `-1` desliga).
+- Durante a música o mic fica aberto, mas só a wake word é procurada. O ReSpeaker não tem cancelamento de eco, então com a música muito alta perto do mic a wake word pode falhar: nesse caso, use o botão.
+- Requisitos no PC: `ffmpeg` e `node` (o YouTube exige um runtime JS no yt-dlp, `MUSIC_JS_RUNTIME`). O `yt-dlp` vem pelo `uv sync`. Se o YouTube mudar e a música parar de funcionar, rode `uv lock --upgrade-package yt-dlp && uv sync`.
+
 ## Testes sem microfone
 
 ```bash
 cd PoC/server
 uv run python scripts/test_stt.py tts_service/voices/minnie_ref.wav --realtime   # parciais em tempo real
 uv run python scripts/test_e2e.py --say "Oi Minnie, qual é a capital da França?"   # fluxo completo
+uv run python scripts/test_e2e.py --say "Oi Minnie, qual é a capital da França?" \
+    --say "E quantos habitantes ela tem?" --say "Não, era só isso, obrigado."           # conversa
+uv run python scripts/test_music.py "garota de ipanema"                            # busca + 20s em out_music.wav
+uv run python scripts/test_e2e.py --say "Oi Minnie, toca Garota de Ipanema" --stop-music-after 15
+uv run python scripts/test_e2e.py --say "Oi Minnie, toca Garota de Ipanema" --say "Oi Minnie, para a música"
 ```
 
 ## Protocolo WebSocket (`/ws`)
@@ -122,12 +149,15 @@ uv run python scripts/test_e2e.py --say "Oi Minnie, qual é a capital da França
 | Direção | Mensagem |
 |---|---|
 | cliente → servidor | `{"type":"hello","sample_rate":44100,"channels":1}` (o servidor reamostra para 16kHz) |
-| cliente → servidor | binário: PCM int16 mono do microfone (só em `idle`/`listening`) |
+| cliente → servidor | binário: PCM int16 mono do microfone (só em `idle`/`listening`/`playing`) |
 | cliente → servidor | `{"type":"playback_done"}` quando termina de tocar a resposta |
-| servidor → cliente | `{"type":"state","value":"idle｜listening｜thinking｜speaking"}` |
+| cliente → servidor | `{"type":"stop_music"}` (Enter / botão) |
+| servidor → cliente | `{"type":"state","value":"idle｜listening｜thinking｜speaking｜playing"}` |
 | servidor → cliente | `{"type":"partial","text":...}` / `{"type":"transcript","text":...}` |
 | servidor → cliente | `{"type":"play_sound","name":"confirm"}` |
 | servidor → cliente | `{"type":"audio_start","sample_rate":24000}`, binários PCM int16, `{"type":"audio_end"}` (uma frase) |
+| servidor → cliente | música: `{"type":"audio_start","sample_rate":48000,"kind":"music"}` + binários (em tempo real, ~1s adiantado) |
+| servidor → cliente | `{"type":"duck","value":0.2}` / `1.0` (volume da música) e `{"type":"stop_audio"}` (descarta o que falta tocar) |
 | servidor → cliente | `{"type":"response_end"}` |
 
 Half-duplex: enquanto a assistente pensa ou fala, o microfone não é enviado. Isso evita que ela ouça a própria voz, já que o ReSpeaker 2-mic não tem cancelamento de eco.
