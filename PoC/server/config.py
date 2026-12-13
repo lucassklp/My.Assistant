@@ -33,7 +33,10 @@ VAD_MIN_SILENCE_MS = int(os.getenv("VAD_MIN_SILENCE_MS", "600"))
 VAD_SPEECH_PAD_MS = int(os.getenv("VAD_SPEECH_PAD_MS", "200"))
 
 # Diálogo
-WAKE_WORDS = _list("WAKE_WORDS", "testando,estando")
+# Wake word = cumprimento + nome ("oi minnie", "hey minnie", "e aí minnie").
+# O STT costuma escrever "Minnie" como "mini" e "hey" como "ei", por isso as variantes.
+WAKE_GREETINGS = _list("WAKE_GREETINGS", "oi,hey,hei,ei,e ai,eai,ai")
+WAKE_NAMES = _list("WAKE_NAMES", "minnie,mini,minie,minni,miny,mine")
 LISTEN_TIMEOUT_S = float(os.getenv("LISTEN_TIMEOUT_S", "8"))
 
 # LLM
@@ -48,7 +51,9 @@ OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "")  # ex.: veja https://openro
 OPENROUTER_REASONING_EFFORT = os.getenv("OPENROUTER_REASONING_EFFORT", "minimal")
 SYSTEM_PROMPT = os.getenv(
     "SYSTEM_PROMPT",
-    "Você é uma assistente de voz simpática, alegre e carinhosa que fala português do Brasil. "
+    "Você é a Minnie, uma assistente de voz simpática, alegre e carinhosa que fala português do Brasil. "
+    "As pessoas te chamam dizendo \"Oi Minnie\", \"Hey Minnie\" ou \"E aí Minnie\"; "
+    "se perguntarem seu nome, diga que é Minnie. "
     "Suas respostas serão lidas em voz alta: retorne apenas texto corrido e limpo, sem formatação, "
     "sem markdown, sem listas, sem emojis e sem tags. Seja breve: no máximo 3 ou 4 frases curtas, "
     "a menos que peçam mais detalhes.",
@@ -59,3 +64,5 @@ LLM_FALLBACK_TEXT = os.getenv(
 
 # TTS (microserviço separado em tts_service/)
 TTS_URL = os.getenv("TTS_URL", "http://127.0.0.1:8766")
+# Depois da 1ª frase, junta as frases já prontas do LLM até este tamanho por chamada de TTS.
+TTS_GROUP_MAX_CHARS = int(os.getenv("TTS_GROUP_MAX_CHARS", "300"))

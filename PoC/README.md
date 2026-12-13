@@ -107,14 +107,14 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 
 Também dá para testar o cliente no próprio PC: `python client.py --server ws://localhost:8765/ws`.
 
-Uso: diga **"testando"** (wake word), espere o *confirm* e faça a pergunta. Também funciona tudo numa frase só: "testando, qual é a capital da França?".
+Uso: diga **"Oi Minnie"**, **"Hey Minnie"** ou **"E aí Minnie"** (wake word), espere o *confirm* e faça a pergunta. Também funciona tudo numa frase só: "Oi Minnie, qual é a capital da França?". O STT costuma escrever o nome como "mini" e o "hey" como "ei", então a detecção aceita essas variantes (`WAKE_GREETINGS` × `WAKE_NAMES` no `.env`).
 
 ## Testes sem microfone
 
 ```bash
 cd PoC/server
 uv run python scripts/test_stt.py tts_service/voices/minnie_ref.wav --realtime   # parciais em tempo real
-uv run python scripts/test_e2e.py --say "Testando. Qual é a capital da França?"   # fluxo completo
+uv run python scripts/test_e2e.py --say "Oi Minnie, qual é a capital da França?"   # fluxo completo
 ```
 
 ## Protocolo WebSocket (`/ws`)

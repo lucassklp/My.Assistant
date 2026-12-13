@@ -16,6 +16,7 @@ import time
 from contextlib import asynccontextmanager
 
 import numpy as np
+import torch
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
@@ -30,7 +31,15 @@ TTS_VOICE = os.getenv("TTS_VOICE", "minnie")
 TTS_LANGUAGE = os.getenv("TTS_LANGUAGE", "Portuguese")
 # Passos do codec por chunk de streaming (12 ≈ 1s de áudio). Menor = primeiro áudio mais cedo.
 TTS_CHUNK_STEPS = int(os.getenv("TTS_CHUNK_STEPS", "6"))
-TTS_TEMPERATURE = float(os.getenv("TTS_TEMPERATURE", "0.8"))
+# Amostragem mais conservadora = menos variação de timbre/sotaque entre frases.
+TTS_TEMPERATURE = float(os.getenv("TTS_TEMPERATURE", "0.6"))
+TTS_TOP_K = int(os.getenv("TTS_TOP_K", "30"))
+# Seed fixa antes de cada geração (vazio = aleatório).
+TTS_SEED = os.getenv("TTS_SEED", "42").strip()
+# Instrução de estilo/dialeto (o modelo só conhece "Portuguese", sem distinguir PT-BR de PT-PT).
+TTS_INSTRUCT = os.getenv(
+    "TTS_INSTRUCT", "Fale em português brasileiro, com sotaque do Brasil, de forma alegre e natural."
+).strip()
 
 log = logging.getLogger("tts")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [tts] %(message)s")
@@ -67,6 +76,8 @@ def load():
 def synth_stream(text: str):
     """Gera PCM int16 em pedaços conforme o modelo produz o áudio."""
     with state.lock:
+        if TTS_SEED:
+            torch.manual_seed(int(TTS_SEED))
         t0 = time.perf_counter()
         first = None
         total = 0
@@ -77,6 +88,8 @@ def synth_stream(text: str):
             ref_text=state.ref_text,
             chunk_size=TTS_CHUNK_STEPS,
             temperature=TTS_TEMPERATURE,
+            top_k=TTS_TOP_K,
+            instruct=TTS_INSTRUCT or None,
         ):
             if first is None:
                 first = time.perf_counter() - t0

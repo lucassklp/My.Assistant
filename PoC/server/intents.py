@@ -45,24 +45,32 @@ dictionary = {
 }
 
 
+def _wake_pattern() -> re.Pattern:
+    # cumprimento + nome, com ou sem espaço entre eles ("oi mini", "oimini", "e ai mini")
+    greets = "|".join(re.escape(normalize(g)).replace(r"\ ", r"\s*") for g in config.WAKE_GREETINGS)
+    names = "|".join(re.escape(normalize(n)) for n in config.WAKE_NAMES)
+    return re.compile(rf"\b(?:{greets})\s*(?:{names})\b")
+
+
+_WAKE_RE = _wake_pattern()
+
+
 def find_wake_word(text: str) -> tuple[bool, str]:
     """
-    Procura a wake word no texto (normalizado).
-    Retorna (encontrou, restante_depois_da_wake_word) — o restante preserva o texto original
-    o máximo possível para ser usado como comando ("testando, pesquise sobre a lua").
+    Procura a wake word ("oi minnie", "hey minnie", "e aí minnie") no texto normalizado.
+    Retorna (encontrou, restante_depois_da_wake_word). O restante preserva o texto original
+    o máximo possível para ser usado como comando ("oi minnie, pesquise sobre a lua").
     """
     norm = normalize(text)
-    for word in config.WAKE_WORDS:
-        w = normalize(word)
-        m = re.search(rf"\b{re.escape(w)}\b", norm)
-        if m:
-            rest_norm = norm[m.end():].strip()
-            # tenta recuperar o trecho original (com acentos) correspondente ao restante
-            words_rest = len(rest_norm.split())
-            original_words = text.split()
-            rest = " ".join(original_words[-words_rest:]) if words_rest else ""
-            return True, rest.strip(" ,.!?")
-    return False, ""
+    m = _WAKE_RE.search(norm)
+    if not m:
+        return False, ""
+    rest_norm = norm[m.end():].strip()
+    # recupera o trecho original (com acentos) correspondente ao restante
+    words_rest = len(rest_norm.split())
+    original_words = text.split()
+    rest = " ".join(original_words[-words_rest:]) if words_rest else ""
+    return True, rest.strip(" ,.!?")
 
 
 def get_intent(utterance: str) -> IntentData:

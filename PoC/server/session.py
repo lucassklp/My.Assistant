@@ -165,7 +165,7 @@ class Session:
             if self.state == "idle":
                 await self._wake()  # wake word só apareceu na final
             if rest:
-                self._start_response(rest)  # "testando, pesquise sobre a lua"
+                self._start_response(rest)  # "oi minnie, pesquise sobre a lua"
             else:
                 self.listen_deadline = time.monotonic() + config.LISTEN_TIMEOUT_S
             return
@@ -211,7 +211,17 @@ class Session:
             producer = asyncio.create_task(produce())
             answer: list[str] = []
             first_audio = True
-            while (sentence := await sentences.get()) is not None:
+            done = False
+            while not done and (sentence := await sentences.get()) is not None:
+                # A 1ª frase vai sozinha (latência). Depois junta tudo que o LLM já
+                # mandou num bloco só: menos emendas = voz mais consistente.
+                if not first_audio:
+                    while len(sentence) < config.TTS_GROUP_MAX_CHARS and not sentences.empty():
+                        nxt = sentences.get_nowait()
+                        if nxt is None:
+                            done = True
+                            break
+                        sentence = f"{sentence} {nxt}"
                 answer.append(sentence)
                 started = False
                 async for sr, pcm in tts_client.synth_stream(sentence):

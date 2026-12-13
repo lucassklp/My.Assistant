@@ -2,7 +2,7 @@
 Teste ponta a ponta sem microfone: simula o Pi enviando áudio em tempo real pelo WebSocket.
 
     # usa o próprio TTS para gerar a fala de entrada
-    uv run python scripts/test_e2e.py --say "Testando. Qual é a capital da França?"
+    uv run python scripts/test_e2e.py --say "Oi Minnie, qual é a capital da França?"
     # ou um arquivo gravado
     uv run python scripts/test_e2e.py --wav minha_fala.wav
 
