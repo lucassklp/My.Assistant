@@ -189,7 +189,7 @@ async def main():
                         if final_state == "idle":
                             break
                 elif m["type"] == "audio_start":
-                    if m.get("kind") == "music":
+                    if m.get("kind") in ("music", "alarm"):
                         in_music, music_sr = True, m["sample_rate"]
                         lat = time.perf_counter() - st["speech_end"]
                         print(f"{ts()} 1º áudio da música ({lat:.2f}s após o fim da fala)")

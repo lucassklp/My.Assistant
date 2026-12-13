@@ -20,6 +20,10 @@ class Intent(Enum):
     NO = 5
     STOP = 6
     VOLUME = 7
+    TIME = 8  # parâmetro: "time" (que horas são) | "date" (que dia é hoje)
+    ALARM = 9  # parâmetro: "alarm" | "schedule" | "remind" | "maybe" (só é alarme se tiver data/hora)
+    ALARM_LIST = 10
+    ALARM_CANCEL = 11  # parâmetro: "next" | "last" | "all"
 
 
 @dataclass
@@ -49,7 +53,7 @@ dictionary = {
     # frase curta e inteira: "para" também é preposição; só é usada com música tocando
     Intent.STOP: [re.compile(
         r"^(?:pode\s+)?(?:para|pare|parar|paralisa|chega|desliga|desligar|stop|cancela|cancelar|pausa|pausar)"
-        r"(?:\s+(?:a\s+)?(?:musica|som|isso))?(?:\s+(?:por favor|minnie|mini))?$"
+        r"(?:\s+(?:a\s+|o\s+)?(?:musica|som|isso|alarme|despertador))?(?:\s+(?:por favor|minnie|mini))?$"
     )],
     Intent.SEARCH: [re.compile(r"^(pesquise sobre|pesquise|pesquisa sobre|pesquisa|procure sobre|procure)\b(.*)")],
     Intent.YES: [re.compile(r"^(sim|claro|com certeza|pode ser|pode|ok)\b")],
@@ -89,6 +93,9 @@ def _original_tail(text: str, tail_norm: str) -> str:
 
 def get_intent(utterance: str) -> IntentData:
     norm = normalize(utterance)
+    clock = parse_clock(norm)  # antes de PLAY: "coloca um alarme às 7" não é música
+    if clock is not None:
+        return IntentData(clock[0], utterance, clock[1:])
     volume = parse_volume(norm)  # antes de PLAY: "coloca o volume em 50" não é música
     if volume is not None:
         return IntentData(Intent.VOLUME, utterance, [volume])
@@ -135,16 +142,35 @@ _UNITS = [
     "treze", "catorze", "quinze", "dezesseis", "dezessete", "dezoito", "dezenove",
 ]
 _TENS = ["", "", "vinte", "trinta", "quarenta", "cinquenta", "sessenta", "setenta", "oitenta", "noventa"]
+_HUNDREDS = ["", "cento", "duzentos", "trezentos", "quatrocentos", "quinhentos", "seiscentos", "setecentos",
+             "oitocentos", "novecentos"]
 
 
-def number_to_words(n: int) -> str:
-    """0-100 por extenso, para o TTS (que lê mal os dígitos): 75 -> "setenta e cinco"."""
-    if n >= 100:
-        return "cem"
+def number_to_words(n: int, feminine: bool = False) -> str:
+    """
+    Por extenso, para o TTS (que lê mal os dígitos): 75 -> "setenta e cinco", 2026 -> "dois mil e vinte e seis".
+    feminine: "uma"/"duas" no fim ("duas horas", "vinte e uma horas").
+    """
+    n = max(int(n), 0)
     if n < 20:
-        return _UNITS[max(n, 0)]
-    tens, unit = divmod(n, 10)
-    return _TENS[tens] + (f" e {_UNITS[unit]}" if unit else "")
+        words = _UNITS[n]
+    elif n < 100:
+        tens, unit = divmod(n, 10)
+        words = _TENS[tens] + (f" e {_UNITS[unit]}" if unit else "")
+    elif n == 100:
+        words = "cem"
+    elif n < 1000:
+        hundreds, rest = divmod(n, 100)
+        words = _HUNDREDS[hundreds] + (f" e {number_to_words(rest)}" if rest else "")
+    else:
+        thousands, rest = divmod(n, 1000)
+        words = "mil" if thousands == 1 else f"{number_to_words(thousands)} mil"
+        if rest:
+            words += f" e {number_to_words(rest)}" if rest < 100 or rest % 100 == 0 else f" {number_to_words(rest)}"
+    if feminine:
+        words = re.sub(r"\bum$", "uma", words)
+        words = re.sub(r"\bdois$", "duas", words)
+    return words
 
 
 # --- volume ---------------------------------------------------------------------------------
@@ -244,4 +270,83 @@ def parse_volume(norm: str) -> str | None:
         if m.group("rest"):
             return _volume_value(m.group("rest"), bool(m.group("down")))
         return "-" if m.group("down") else "+"
+    return None
+
+
+# --- horas, data e agendamentos ---------------------------------------------------------------
+# parse_clock devolve (Intent, parâmetro) ou None. Quem entende a data/hora do agendamento é o
+# timeparse.py (e a LLM, quando ele não entende); aqui só se reconhece o tipo de pedido.
+def strip_polite(norm: str) -> str:
+    """Tira "pode", "por favor", "minnie"... do começo e do fim (mesmas regras do volume)."""
+    while m := _V_PREFIX.match(norm):
+        norm = norm[m.end():]
+    while m := _V_SUFFIX.search(norm):
+        norm = norm[:m.start()]
+    return norm
+
+
+_C_TIME = re.compile(
+    r"\bque horas?\s+(?:sao|e|tem|ta|esta|seria)\b"
+    r"|^(?:me\s+)?(?:diz|diga|dizer|fala|fale|falar|informa|informe|informar|da|de|ve|veja)\s+"
+    r"(?:pra mim\s+|para mim\s+)?(?:a|as|que)\s+horas?\b"
+    r"|^(?:qual|que)\s+(?:e\s+)?o\s+horario\b|^(?:a|as)?\s*horas?$|^hora certa$"
+    r"|^(?:sabe|voce sabe)\s+(?:me\s+)?(?:dizer\s+)?(?:que\s+|as\s+)?horas?\b"
+)
+_C_DATE = re.compile(
+    r"\bque dia\s+(?:da semana\s+)?(?:e|eh|ta|esta|sera)\s+hoje\b|\bhoje\s+(?:e|eh)\s+(?:que\s+)?dia\b"
+    r"|\bqual\s+(?:e\s+)?a\s+data\s+(?:de\s+)?hoje\b|^(?:qual\s+(?:e\s+)?a\s+)?data\s+de\s+hoje$"
+    r"|\bque\s+data\s+(?:e|eh)\s+hoje\b|^(?:me\s+)?(?:diz|diga|fala|fale)\s+a\s+data\b"
+    r"|\bem que dia (?:estamos|a gente esta|nos estamos)\b|^que dia e hoje\b"
+)
+_C_NOUN = (
+    r"(?:alarmes?|despertador(?:es)?|lembretes?|timers?|temporizador(?:es)?|cronometros?|"
+    r"compromissos?|agendamentos?|eventos?|agenda)"
+)
+_C_LIST = re.compile(
+    rf"^(?:quais|qual|que)\s+(?:sao\s+|e\s+)?(?:os\s+|as\s+|o\s+|a\s+)?(?:meus\s+|minhas\s+|meu\s+|minha\s+)?"
+    rf"(?:proximos?\s+)?{_C_NOUN}\b"
+    rf"|^(?:eu\s+)?(?:tenho|tem|existe|ha)\s+(?:algum\s+|alguma\s+|algum\s+|uns\s+)?{_C_NOUN}"
+    rf"|^(?:me\s+)?(?:lista|listar|liste|mostra|mostre|fala|fale|diz|diga|le|leia)\s+(?:os\s+|as\s+|a\s+|o\s+)?"
+    rf"(?:meus\s+|minhas\s+|minha\s+|meu\s+)?{_C_NOUN}"
+)
+_C_CANCEL = re.compile(
+    r"^(?:cancela|cancelar|cancele|apaga|apagar|apague|remove|remover|remova|exclui|excluir|exclua|"
+    r"deleta|deletar|delete|tira|tirar|tire|desativa|desativar|desative|desmarca|desmarcar|desmarque|"
+    r"desliga|desligar|desligue)\s+"
+    r"(?P<all>(?:todos\s+os|todas\s+as|tudo)\s+)?(?:(?:os|as|o|a|meu|meus|minha|minhas)\s+)*"
+    rf"(?P<which>proximo\s+|ultimo\s+)?(?P<noun>{_C_NOUN})\b"
+)
+_C_SET = re.compile(
+    r"^(?:(?:me\s+)?(?:coloca|colocar|coloque|bota|botar|bote|poe|por|ponha|cria|criar|crie|faz|fazer|faca|"
+    r"define|definir|defina|programa|programar|programe|liga|ligar|ligue|ativa|ativar|ative|seta|setar|"
+    r"adiciona|adicionar|adicione|marca|marcar|marque|quero|queria|preciso\s+de)\s+(?:(?:um|uma|o|a|novo)\s+)*)?"
+    r"(?P<alarm>alarme|despertador|lembrete|timer|temporizador|cronometro)\b"
+    r"|^(?P<schedule>agende|agenda|agendar|marca|marcar|marque)\b"
+    r"|^(?:me\s+)?(?P<wake>acorda|acorde|acordar|desperta|desperte|despertar)(?:\s+me)?\b"
+    r"|^(?:me\s+)?(?P<remind>lembra|lembre|lembrar|avisa|avise|avisar|chama|chame|chamar)(?:\s+me)?"
+    r"(?:\s+(?P<de>de|para|pra))?\b"
+)
+ALARM_CMD_RE = _C_SET  # usado pelo timeparse para saber onde o comando termina
+
+
+def parse_clock(norm: str) -> tuple | None:
+    t = strip_polite(norm)
+    if _C_TIME.search(t):
+        return Intent.TIME, "time"
+    if _C_DATE.search(t):
+        return Intent.TIME, "date"
+    if _C_LIST.match(t):
+        return Intent.ALARM_LIST, ""
+    if m := _C_CANCEL.match(t):
+        plural = m.group("noun").endswith("s") or m.group("noun") == "agenda"
+        which = "all" if m.group("all") or plural else "last" if (m.group("which") or "").startswith("ultimo") else "next"
+        return Intent.ALARM_CANCEL, which
+    if m := _C_SET.match(t):
+        if m.group("alarm"):
+            return Intent.ALARM, "alarm"
+        if m.group("schedule"):
+            return Intent.ALARM, "schedule"
+        if m.group("wake"):
+            return Intent.ALARM, "alarm"
+        return Intent.ALARM, "remind" if m.group("de") else "maybe"
     return None

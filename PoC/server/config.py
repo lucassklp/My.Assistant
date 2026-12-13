@@ -78,6 +78,21 @@ CONVERSATION_PROMPT = os.getenv(
     "Um \"obrigado\" no meio de um assunto, seguido de outro pedido, não encerra a conversa. "
     "Nunca escreva {marker} em nenhuma outra situação.",
 ).replace("{marker}", CONVERSATION_END_MARKER)
+# Data/hora atuais, anexadas ao prompt ({now} = "domingo, 13 de dezembro de 2026, 15:20 (fuso Europe/Lisbon)")
+DATETIME_PROMPT = os.getenv(
+    "DATETIME_PROMPT",
+    "Agora é {now}. Use isso para perguntas sobre datas e dias da semana; diga horas e datas por extenso.",
+)
+# Agendamentos que o parser local não entendeu ("agende dentista no fim de semana que vem de tarde")
+DATETIME_EXTRACT_PROMPT = os.getenv(
+    "DATETIME_EXTRACT_PROMPT",
+    "Agora é {now}. A mensagem do usuário é um pedido de alarme, lembrete ou agendamento, transcrito de voz. "
+    "Responda apenas com um JSON, sem nenhum outro texto: "
+    "{\"datetime\": \"AAAA-MM-DDTHH:MM:SS\" (horário local, no futuro) ou null se o pedido não disser quando, "
+    "\"label\": o compromisso em poucas palavras, com acentos, ou \"\" se for só um alarme}. "
+    "Regras: sem hora, use 09:00; de manhã = 09:00, à tarde = 15:00, à noite = 20:00; "
+    "fim de semana = sábado; durações (\"em 10 minutos\") contam a partir de agora.",
+)
 LLM_FALLBACK_TEXT = os.getenv(
     "LLM_FALLBACK_TEXT", "Desculpe, não consegui acessar o modelo de linguagem agora."
 )
@@ -116,3 +131,19 @@ VOLUME_MUTE_TEXT = os.getenv(  # falado antes de zerar o volume
 )
 VOLUME_ASK_TEXT = os.getenv("VOLUME_ASK_TEXT", "Para quanto? Diga, por exemplo: volume em cinquenta.")
 VOLUME_ERROR_TEXT = os.getenv("VOLUME_ERROR_TEXT", "Desculpe, não consegui mudar o volume.")
+
+# Horas e agendamentos: "que horas são?", "alarme em 10 minutos", "agende dentista na próxima quarta às 10h"
+TIMEZONE = os.getenv("TIMEZONE", "Europe/Lisbon")  # nome IANA (ex.: America/Sao_Paulo)
+ALARMS_FILE = os.getenv("ALARMS_FILE", os.path.join(HERE, "data", "alarms.json"))
+ALARM_DURATION_S = float(os.getenv("ALARM_DURATION_S", "10"))  # duração da musiquinha
+ALARM_VOLUME = float(os.getenv("ALARM_VOLUME", "0.5"))  # ganho da musiquinha (0-1)
+ALARM_DEFAULT_TIME = os.getenv("ALARM_DEFAULT_TIME", "09:00")  # "agende X amanhã" sem hora
+ALARM_MISSED_GRACE_S = float(os.getenv("ALARM_MISSED_GRACE_S", "600"))  # sem cliente: toca se atrasar até isso
+# {when} = "hoje às dez e trinta", {duration} = "dez minutos", {label} = o compromisso
+ALARM_SET_TEXT = os.getenv("ALARM_SET_TEXT", "Pronto, alarme para {when}.")
+ALARM_SET_RELATIVE_TEXT = os.getenv("ALARM_SET_RELATIVE_TEXT", "Pronto, alarme para daqui a {duration}.")
+ALARM_SCHEDULED_TEXT = os.getenv("ALARM_SCHEDULED_TEXT", "Pronto, agendei {label} para {when}.")
+ALARM_ASK_TEXT = os.getenv("ALARM_ASK_TEXT", "Para quando?")
+ALARM_PAST_TEXT = os.getenv("ALARM_PAST_TEXT", "Esse horário já passou.")
+ALARM_NONE_TEXT = os.getenv("ALARM_NONE_TEXT", "Você não tem nenhum alarme.")
+ALARM_CANCELED_TEXT = os.getenv("ALARM_CANCELED_TEXT", "Pronto, cancelei {what}.")

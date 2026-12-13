@@ -36,6 +36,8 @@ PoC/
     session.py            # máquina de estados (idle → listening → thinking → speaking / playing)
     vad.py  intents.py  llm.py  tts_client.py  config.py
     music.py              # busca no YouTube (yt-dlp), toca enquanto baixa (ffmpeg), cache
+    timeparse.py          # entende datas/horas faladas e as fala por extenso (fuso TIMEZONE)
+    alarms.py             # alarmes em data/alarms.json, agendador e a musiquinha
     stt/                  # nemotron.py (padrão), whisper.py (fallback)
     scripts/test_stt.py   # STT em streaming a partir de um .wav
     scripts/test_e2e.py   # simula o Pi: fala sintetizada -> servidor -> resposta em .wav
@@ -156,6 +158,26 @@ Cada conversa nova começa sem histórico. Para o cliente, o modo conversa é s�
 - Sem `amixer` (ou com `--mixer-control soft`), o volume vira um ganho por software no áudio tocado.
 - **Com música tocando:** "Oi Minnie, abaixa o volume para 20" (ou "abaixa a música", "fica muda"...) muda o volume e a música continua, sem resposta falada, que se misturaria à música. "Qual é o volume?" é ignorado nesse caso.
 
+### Horas e alarmes
+
+- **Horas e data:** "que horas são?", "me diz as horas", "que dia é hoje?", "qual é a data de hoje?". A resposta é fixa, por extenso, sem LLM e em ~1s: "São quinze e vinte.", "É meio-dia.", "Hoje é domingo, treze de dezembro de dois mil e vinte e seis.". A LLM também recebe a data e a hora atuais no prompt (`DATETIME_PROMPT`). Por isso ela responde perguntas como "em que dia da semana cai o Natal?" ou "quantos dias faltam para o fim do mês?".
+- **Fuso horário:** `TIMEZONE` no `.env`, nome IANA. O padrão é `Europe/Lisbon` (Portugal); para o Brasil, `America/Sao_Paulo`. Tudo usa esse fuso: horas, data e agendamentos.
+
+| Pedido | Exemplos | Resultado |
+|---|---|---|
+| Alarme relativo | "alarme em 10 segundos", "alarme em 1 hora", "coloca um alarme daqui a uma hora e meia", "timer de 5 minutos", "alarme pra daqui a vinte e cinco minutos" | "Pronto, alarme para daqui a dez segundos." |
+| Alarme num horário | "me acorda às 7 da manhã", "alarme às 3 da tarde", "alarme para as 10 e meia", "alarme hoje às 22h" | "Pronto, alarme para amanhã às sete horas." |
+| Agendamento | "agende reunião com o João na próxima quarta às 10h", "agende dentista amanhã às 15:30", "marca um almoço domingo que vem ao meio-dia", "agenda o aniversário da Maria dia 25", "agende a consulta dia 20 de janeiro ao meio-dia" | "Pronto, agendei reunião com o João para quarta-feira, dia dezesseis, às dez horas." |
+| Lembrete | "me lembra de tomar o remédio às 22h", "me lembra de pagar a conta amanhã de manhã" | "Pronto, agendei tomar o remédio para hoje às vinte e duas horas." |
+| Sem quando | "agende dentista", "me lembra de ligar pra mãe" | ela pergunta "Para quando?" e entende a resposta seguinte |
+| Listar | "quais são os meus alarmes?", "tenho algum compromisso?" | lê os 5 próximos |
+| Cancelar | "cancela o alarme" (o próximo), "cancela o último alarme" (o criado por último), "cancela todos os alarmes" | "Pronto, cancelei ..." |
+
+- **Como ela entende a data:** um parser local (`timeparse.py`) resolve na hora os casos comuns, com números em dígitos ou por extenso: "em/daqui a N segundos/minutos/horas/dias", "às 10h", "10:30", "às 10 e meia", "meio-dia", "da manhã/tarde/noite", "hoje", "amanhã", "depois de amanhã", dia da semana ("quarta", "próxima quarta", "sexta que vem"), "dia 25", "20 de janeiro". O que ele não entende ("no fim de semana que vem à tarde", "no primeiro dia útil de janeiro") vai para a **LLM**, que devolve a data em JSON (`DATETIME_EXTRACT_PROMPT`, +1,5 a 3s).
+- **Regras:** "às 7" sem "da manhã/tarde" é a próxima 7h ou 19h que vier. Uma hora que já passou hoje vai para amanhã. "Quarta" é a próxima quarta (hoje, se ainda der tempo). "Próxima quarta" e "quarta que vem" nunca são hoje. Data sem hora usa a hora do período ("amanhã de manhã" = 9h, à tarde = 15h, à noite = 20h) ou `ALARM_DEFAULT_TIME` (09:00). Um horário explícito que já passou ("hoje às 9", às 15h) é recusado.
+- **Na hora marcada** toca uma musiquinha de `ALARM_DURATION_S` (10s), sintetizada no servidor: uma caixinha de música, sem arquivo de áudio. Por enquanto ela não fala o compromisso. A musiquinha usa o mesmo caminho da música (`kind:"alarm"`), então "Oi Minnie, para" (ou "desliga o alarme"), o Enter e o botão a param. "Oi Minnie, <outro pedido>" também a interrompe e é respondido. Se a Minnie estiver pensando ou falando, o alarme espera a resposta terminar. Se uma música estiver tocando, ela é parada.
+- **Persistência:** os alarmes ficam em `data/alarms.json` (`ALARMS_FILE`) e sobrevivem a reinícios do servidor. Eles são do servidor, não da conexão: tocam em todos os clientes conectados. Se nenhum Pi estiver conectado na hora, o alarme toca quando um conectar, desde que o atraso não passe de `ALARM_MISSED_GRACE_S` (10 min). Depois disso, é descartado.
+
 ## Testes sem microfone
 
 ```bash
@@ -168,6 +190,9 @@ uv run python scripts/test_music.py "garota de ipanema"                         
 uv run python scripts/test_e2e.py --say "Oi Minnie, toca Garota de Ipanema" --stop-music-after 15
 uv run python scripts/test_e2e.py --say "Oi Minnie, toca Garota de Ipanema" --say "Oi Minnie, para a música"
 uv run python scripts/test_e2e.py --say "Oi Minnie, abaixa o volume para 30"                 # volume (Pi simulado)
+uv run python scripts/test_e2e.py --say "Oi Minnie, quais são os meus alarmes?" --say "Que horas são?"
+uv run python scripts/test_e2e.py --say "Oi Minnie, coloca um alarme daqui a trinta segundos"  # o test_e2e desconecta
+                                                     # no fim: o alarme toca quando um cliente se conectar
 ```
 
 ## Protocolo WebSocket (`/ws`)
@@ -184,6 +209,7 @@ uv run python scripts/test_e2e.py --say "Oi Minnie, abaixa o volume para 30"    
 | servidor → cliente | `{"type":"play_sound","name":"confirm"}` |
 | servidor → cliente | `{"type":"audio_start","sample_rate":24000}`, binários PCM int16, `{"type":"audio_end"}` (uma frase) |
 | servidor → cliente | música: `{"type":"audio_start","sample_rate":48000,"kind":"music"}` + binários (em tempo real, ~1s adiantado) |
+| servidor → cliente | alarme: igual à música, com `"kind":"alarm"` (10s de musiquinha; Enter/botão param) |
 | servidor → cliente | `{"type":"duck","value":0.2}` / `1.0` (volume da música) e `{"type":"stop_audio"}` (descarta o que falta tocar) |
 | servidor → cliente | `{"type":"set_volume","value":30}` ou `{"type":"set_volume","delta":-10}` (volume de saída do Pi, 0-100) |
 | servidor → cliente | `{"type":"response_end"}` |

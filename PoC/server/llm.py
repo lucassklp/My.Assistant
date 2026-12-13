@@ -10,9 +10,12 @@ import logging
 import re
 from typing import AsyncIterator
 
+from datetime import datetime
+
 import httpx
 
 import config
+import timeparse
 
 log = logging.getLogger("llm")
 
@@ -121,7 +124,8 @@ async def stream_sentences(messages: list[dict], flags: dict | None = None) -> A
     """
     flags = {} if flags is None else flags
     tokens = _PROVIDERS[config.LLM_PROVIDER]
-    system = f"{config.SYSTEM_PROMPT} {config.CONVERSATION_PROMPT}".strip()
+    system = f"{config.SYSTEM_PROMPT} {config.CONVERSATION_PROMPT} {config.DATETIME_PROMPT}".strip()
+    system = system.replace("{now}", timeparse.context())
     full = [{"role": "system", "content": system}, *messages]
     buffer = ""
     try:
@@ -144,3 +148,42 @@ async def stream_sentences(messages: list[dict], flags: dict | None = None) -> A
     tail = _clean(_strip_marker(buffer, flags))
     if _speakable(tail):
         yield tail
+
+
+# --- extração de data/hora (agendamentos que o timeparse não entendeu) --------------------
+_JSON = re.compile(r"\{.*\}", re.DOTALL)
+
+
+async def complete(messages: list[dict]) -> str:
+    """Resposta inteira, sem streaming de frases (para tarefas internas, como extrair JSON)."""
+    tokens = _PROVIDERS[config.LLM_PROVIDER]
+    async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=5.0)) as client:
+        return "".join([t async for t in tokens(client, messages)])
+
+
+async def extract_datetime(request: str) -> tuple[datetime | None, str]:
+    """
+    Data/hora e compromisso de um pedido de agendamento, pela LLM: (quando, compromisso).
+    quando = None se o pedido não diz quando (ou se a LLM falhar).
+    """
+    messages = [
+        {"role": "system", "content": config.DATETIME_EXTRACT_PROMPT.replace("{now}", timeparse.context())},
+        {"role": "user", "content": request},
+    ]
+    try:
+        raw = await complete(messages)
+        data = json.loads(_JSON.search(raw).group(0))
+    except Exception as exc:  # noqa: BLE001 (rede, JSON inválido...)
+        log.error("Falha ao extrair data/hora com a LLM: %s", exc)
+        return None, ""
+    log.info("LLM extraiu data/hora: %s", data)
+    label = str(data.get("label") or "").strip()
+    when = data.get("datetime")
+    if not when:
+        return None, label
+    try:
+        dt = datetime.fromisoformat(str(when))
+    except ValueError:
+        log.error("data/hora inválida da LLM: %r", when)
+        return None, label
+    return (dt.replace(tzinfo=timeparse.TZ) if dt.tzinfo is None else dt.astimezone(timeparse.TZ)), label

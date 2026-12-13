@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
+import alarms
 import config
 import llm
 import tts_client
@@ -16,13 +17,14 @@ from session import Session
 from stt.base import load_engine
 
 logging.basicConfig(level=logging.WARNING, format="%(asctime)s [%(name)s] %(message)s")
-for name in ("main", "session", "stt", "llm", "music"):
+for name in ("main", "session", "stt", "llm", "music", "alarms"):
     logging.getLogger(name).setLevel(logging.INFO)
 log = logging.getLogger("main")
 
 
 class State:
     stt = None
+    sessions: set[Session] = set()  # conexões abertas (os alarmes tocam em todas)
 
 
 state = State()
@@ -34,8 +36,10 @@ async def lifespan(_app: FastAPI):
     tts = await tts_client.health()
     if not tts.get("ok"):
         log.warning("Serviço de TTS indisponível em %s: %s", config.TTS_URL, tts)
-    log.info("Servidor pronto em ws://%s:%d/ws", config.HOST, config.PORT)
+    scheduler = asyncio.create_task(alarms.run_scheduler(lambda: list(state.sessions)))
+    log.info("Servidor pronto em ws://%s:%d/ws (fuso %s)", config.HOST, config.PORT, config.TIMEZONE)
     yield
+    scheduler.cancel()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -55,9 +59,12 @@ async def health():
 async def ws_endpoint(ws: WebSocket):
     await ws.accept()
     log.info("conexão de %s", ws.client)
+    session = Session(ws, state.stt)
+    state.sessions.add(session)
     try:
-        await Session(ws, state.stt).run()
+        await session.run()
     except WebSocketDisconnect:
         pass
     finally:
+        state.sessions.discard(session)
         log.info("desconectado: %s", ws.client)

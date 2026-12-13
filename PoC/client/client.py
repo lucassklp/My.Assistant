@@ -334,7 +334,7 @@ class Client:
                 self.player.play(*self.confirm)
             elif kind == "audio_start":
                 self.audio_sr = int(m["sample_rate"])
-                self.audio_music = m.get("kind") == "music"
+                self.audio_music = m.get("kind") in ("music", "alarm")  # alarme: Enter/botão param
                 self.drop_audio = False
             elif kind == "duck":
                 self.player.music_gain = float(m["value"])
