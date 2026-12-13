@@ -43,6 +43,9 @@ OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5vl:7b")
 OPENROUTER_URL = os.getenv("OPENROUTER_URL", "https://openrouter.ai/api/v1")
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
 OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "")  # ex.: veja https://openrouter.ai/models
+# Esforço de raciocínio (modelos com reasoning): minimal | low | medium | high | vazio = padrão do modelo.
+# "minimal" derruba o tempo até o 1º token (gemini flash: ~4s -> ~1.3s).
+OPENROUTER_REASONING_EFFORT = os.getenv("OPENROUTER_REASONING_EFFORT", "minimal")
 SYSTEM_PROMPT = os.getenv(
     "SYSTEM_PROMPT",
     "Você é uma assistente de voz simpática, alegre e carinhosa que fala português do Brasil. "

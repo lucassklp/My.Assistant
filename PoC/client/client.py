@@ -106,15 +106,23 @@ class Client:
         self.samplerate = args.samplerate or int(in_info["default_samplerate"])
         self.blocksize = int(self.samplerate * args.block_ms / 1000)
         self.mic_q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=50)
+        self.channels = args.channels
         self.state = "idle"
         self.loop: asyncio.AbstractEventLoop | None = None
-        print(f"Microfone: {in_info['name']} @ {self.samplerate}Hz, blocos de {args.block_ms}ms")
+        self.level = 0.0  # RMS do último bloco (0..1), para o --meter
+        print(
+            f"Microfone: [{in_info['index']}] {in_info['name']} @ {self.samplerate}Hz, "
+            f"{self.channels} canal(is) (máx {in_info['max_input_channels']}), blocos de {args.block_ms}ms"
+        )
 
     def _mic_callback(self, indata, frames, time_info, status):
         if status:
             print(f"\n[mic] {status}", file=sys.stderr)
-        data = bytes(indata)
-        self.loop.call_soon_threadsafe(self._enqueue_mic, data)
+        x = np.frombuffer(indata, dtype=np.int16)
+        if self.channels > 1:  # downmix para mono
+            x = x.reshape(-1, self.channels).mean(axis=1).astype(np.int16)
+        self.level = float(np.sqrt(np.mean(np.square(x.astype(np.float32))))) / 32768 if x.size else 0.0
+        self.loop.call_soon_threadsafe(self._enqueue_mic, x.tobytes())
 
     def _enqueue_mic(self, data: bytes):
         if self.mic_q.full():
@@ -155,17 +163,33 @@ class Client:
                     lambda: asyncio.run_coroutine_threadsafe(ws.send(json.dumps({"type": "playback_done"})), loop)
                 )
 
-    async def run(self):
-        self.loop = asyncio.get_running_loop()
-        self.audio_sr = 24000
-        with sd.RawInputStream(
+    def _open_mic(self):
+        return sd.RawInputStream(
             samplerate=self.samplerate,
             blocksize=self.blocksize,
             dtype="int16",
-            channels=1,
+            channels=self.channels,
             device=self.args.input_device,
             callback=self._mic_callback,
-        ):
+        )
+
+    async def meter(self):
+        """Mostra o nível do microfone ao vivo, sem conectar no servidor."""
+        self.loop = asyncio.get_running_loop()
+        print("Fale perto do microfone (Ctrl+C para sair). Silêncio total = mic mudo/dispositivo errado.")
+        with self._open_mic():
+            while True:
+                await asyncio.sleep(0.1)
+                while not self.mic_q.empty():
+                    self.mic_q.get_nowait()
+                db = 20 * np.log10(max(self.level, 1e-6))
+                bar = "#" * int(max(0, db + 60) / 60 * 50)
+                print(f"\r{db:6.1f} dBFS |{bar:<50}|", end="", flush=True)
+
+    async def run(self):
+        self.loop = asyncio.get_running_loop()
+        self.audio_sr = 24000
+        with self._open_mic():
             backoff = 1
             while True:
                 try:
@@ -200,13 +224,17 @@ def main():
     parser.add_argument("--output-device", type=parse_device, default=os.getenv("ASSISTANT_OUTPUT_DEVICE"))
     parser.add_argument("--samplerate", type=int, default=None, help="Taxa do microfone (padrão: a do dispositivo)")
     parser.add_argument("--block-ms", type=int, default=64)
+    parser.add_argument("--channels", type=int, default=int(os.getenv("ASSISTANT_INPUT_CHANNELS", "1")),
+                        help="Canais capturados do mic (ex.: 2 para o ReSpeaker direto no hw); é feito downmix p/ mono")
     parser.add_argument("--list-devices", action="store_true")
+    parser.add_argument("--meter", action="store_true", help="Só mostra o nível do microfone (diagnóstico)")
     args = parser.parse_args()
     if args.list_devices:
         print(sd.query_devices())
         return
     try:
-        asyncio.run(Client(args).run())
+        client = Client(args)
+        asyncio.run(client.meter() if args.meter else client.run())
     except KeyboardInterrupt:
         print("\nConcluído")
 

@@ -58,6 +58,8 @@ async def _openrouter_tokens(client: httpx.AsyncClient, messages: list[dict]) ->
     if not config.OPENROUTER_MODEL:
         raise RuntimeError("OPENROUTER_MODEL não configurado (ex.: um ID de https://openrouter.ai/models)")
     payload = {"model": config.OPENROUTER_MODEL, "messages": messages, "stream": True}
+    if config.OPENROUTER_REASONING_EFFORT:
+        payload["reasoning"] = {"effort": config.OPENROUTER_REASONING_EFFORT, "exclude": True}
     headers = {"Authorization": f"Bearer {config.OPENROUTER_API_KEY}", "X-Title": "My.Assistant PoC"}
     url = f"{config.OPENROUTER_URL}/chat/completions"
     async with client.stream("POST", url, json=payload, headers=headers) as resp:

@@ -26,6 +26,8 @@ from vad import Endpointer
 
 log = logging.getLogger("session")
 
+AUDIO_STATS_INTERVAL_S = 5.0
+
 
 class Session:
     def __init__(self, ws: WebSocket, stt: StreamingSTT):
@@ -41,6 +43,12 @@ class Session:
         self.playback_done = asyncio.Event()
         self.response_task: asyncio.Task | None = None
         self.send_lock = asyncio.Lock()
+        # diagnóstico do áudio recebido (logado a cada AUDIO_STATS_INTERVAL_S)
+        self.stats_t0 = time.monotonic()
+        self.stats_bytes = 0
+        self.stats_peak = 0
+        self.stats_sq = 0.0
+        self.stats_n = 0
 
     # --- envio ------------------------------------------------------------------
     async def send_json(self, obj: dict):
@@ -87,10 +95,30 @@ class Session:
             self.playback_done.set()
 
     # --- áudio do microfone -------------------------------------------------------
+    def _audio_stats(self, raw: np.ndarray, nbytes: int):
+        self.stats_bytes += nbytes
+        if raw.size:
+            self.stats_peak = max(self.stats_peak, int(np.abs(raw.astype(np.int32)).max()))
+            self.stats_sq += float(np.square(raw.astype(np.float64)).sum())
+            self.stats_n += raw.size
+        elapsed = time.monotonic() - self.stats_t0
+        if elapsed < AUDIO_STATS_INTERVAL_S:
+            return
+        rms = (self.stats_sq / max(self.stats_n, 1)) ** 0.5
+        dbfs = 20 * np.log10(max(rms, 1) / 32768)
+        log.info(
+            "áudio recebido: %.1f KB/s | RMS %.0f dBFS | pico %d/32767 | estado %s%s",
+            self.stats_bytes / 1024 / elapsed, dbfs, self.stats_peak, self.state,
+            "  <-- silêncio total: mic mudo ou dispositivo errado?" if self.stats_peak < 50 else "",
+        )
+        self.stats_t0, self.stats_bytes, self.stats_peak, self.stats_sq, self.stats_n = time.monotonic(), 0, 0, 0.0, 0
+
     async def _on_audio(self, data: bytes):
+        raw = np.frombuffer(data, dtype=np.int16)
+        self._audio_stats(raw, len(data))
         if self.state not in ("idle", "listening"):
             return  # half-duplex
-        pcm = np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
+        pcm = raw.astype(np.float32) / 32768.0
         if self.resampler:
             pcm = self.resampler.resample_chunk(pcm)
         for kind, audio in self.endpointer.process(pcm):
