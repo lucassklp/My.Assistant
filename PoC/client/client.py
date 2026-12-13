@@ -105,7 +105,9 @@ class Client:
         in_info = sd.query_devices(args.input_device, "input")
         self.samplerate = args.samplerate or int(in_info["default_samplerate"])
         self.blocksize = int(self.samplerate * args.block_ms / 1000)
-        self.mic_q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=50)
+        # criada dentro do loop em _bind_loop(): no Python 3.9 (Pi) uma asyncio.Queue criada fora
+        # do loop em execução fica presa a outro loop e o await nunca recebe o áudio do microfone.
+        self.mic_q = None
         self.channels = args.channels
         self.state = "idle"
         self.loop: asyncio.AbstractEventLoop | None = None
@@ -125,6 +127,8 @@ class Client:
         self.loop.call_soon_threadsafe(self._enqueue_mic, x.tobytes())
 
     def _enqueue_mic(self, data: bytes):
+        if self.mic_q is None:
+            return
         if self.mic_q.full():
             self.mic_q.get_nowait()  # descarta o mais antigo em vez de acumular atraso
         self.mic_q.put_nowait(data)
@@ -163,6 +167,10 @@ class Client:
                     lambda: asyncio.run_coroutine_threadsafe(ws.send(json.dumps({"type": "playback_done"})), loop)
                 )
 
+    def _bind_loop(self):
+        self.loop = asyncio.get_running_loop()
+        self.mic_q = asyncio.Queue(maxsize=50)
+
     def _open_mic(self):
         return sd.RawInputStream(
             samplerate=self.samplerate,
@@ -175,7 +183,7 @@ class Client:
 
     async def meter(self):
         """Mostra o nível do microfone ao vivo, sem conectar no servidor."""
-        self.loop = asyncio.get_running_loop()
+        self._bind_loop()
         print("Fale perto do microfone (Ctrl+C para sair). Silêncio total = mic mudo/dispositivo errado.")
         with self._open_mic():
             while True:
@@ -187,7 +195,7 @@ class Client:
                 print(f"\r{db:6.1f} dBFS |{bar:<50}|", end="", flush=True)
 
     async def run(self):
-        self.loop = asyncio.get_running_loop()
+        self._bind_loop()
         self.audio_sr = 24000
         with self._open_mic():
             backoff = 1
