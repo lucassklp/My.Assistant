@@ -28,6 +28,17 @@ def _clean(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+def _pop_sentence(buffer: str) -> tuple[str | None, str]:
+    """
+    Tira a primeira frase completa do buffer. Frases muito curtas ("Claro!") são juntadas
+    com a seguinte em vez de travar a divisão.
+    """
+    for m in _SENTENCE_END.finditer(buffer):
+        if len(buffer[: m.start()].strip()) >= _MIN_SENTENCE_CHARS:
+            return buffer[: m.start()], buffer[m.end() :]
+    return None, buffer
+
+
 # --- fontes de tokens -----------------------------------------------------------------
 async def _ollama_tokens(client: httpx.AsyncClient, messages: list[dict]) -> AsyncIterator[str]:
     payload = {
@@ -99,10 +110,10 @@ async def stream_sentences(messages: list[dict]) -> AsyncIterator[str]:
                 buffer += token
                 # emite todas as frases completas que já estão no buffer
                 while True:
-                    parts = _SENTENCE_END.split(buffer, maxsplit=1)
-                    if len(parts) < 2 or len(parts[0].strip()) < _MIN_SENTENCE_CHARS:
+                    sentence, buffer = _pop_sentence(buffer)
+                    if sentence is None:
                         break
-                    sentence, buffer = _clean(parts[0]), parts[1]
+                    sentence = _clean(sentence)
                     if sentence:
                         yield sentence
     except Exception as exc:  # noqa: BLE001
